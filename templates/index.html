@@ -1,0 +1,404 @@
+{% extends "base.html" %}
+
+{% macro auc_band(auc) -%}
+  {%- if auc >= 0.9 -%}Outstanding
+  {%- elif auc >= 0.8 -%}Excellent
+  {%- elif auc >= 0.7 -%}Acceptable
+  {%- elif auc > 0.5 -%}Poor
+  {%- else -%}No discrimination
+  {%- endif -%}
+{%- endmacro %}
+
+{% block head %}
+  {% if results %}<script src="{{ url_for('plotly_js') }}" defer></script>{% endif %}
+{% endblock %}
+
+{% block topbar_actions %}
+  {% if dataset %}
+    <form method="post" action="{{ url_for('reset') }}" data-confirm="Clear the uploaded dataset and results?">
+      <button class="btn btn-ghost btn-sm" type="submit">Start over</button>
+    </form>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+{% set step = 4 if results else (3 if dataset else 1) %}
+<ol class="stepper" aria-label="Progress">
+  <li class="{{ 'done' if dataset else 'active' }}"><span>1</span>Upload</li>
+  <li class="{{ 'done' if dataset else '' }}"><span>2</span>Inspect</li>
+  <li class="{{ 'done' if results else ('active' if dataset else '') }}"><span>3</span>Specify &amp; fit</li>
+  <li class="{{ 'active' if results else '' }}"><span>4</span>Results &amp; export</li>
+</ol>
+
+{# ------------------------------------------------------------------ Upload #}
+<section class="card" id="upload">
+  <div class="card-head">
+    <div>
+      <h2>1. Upload master patient dataset</h2>
+      <p class="muted">One row per patient. Excel (<code>.xlsx</code>, <code>.xls</code>) or <code>.csv</code>, up to {{ max_upload_mb }} MB.</p>
+    </div>
+    {% if dataset %}
+      <div class="file-chip" title="Uploaded {{ dataset.uploaded_at }} UTC">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+        <span>{{ dataset.filename }}{% if dataset.sheet %} · {{ dataset.sheet }}{% endif %}</span>
+      </div>
+    {% endif %}
+  </div>
+
+  <form method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" id="upload-form">
+    <label class="dropzone" id="dropzone">
+      <input type="file" name="dataset" id="dataset-input" accept=".csv,.xlsx,.xls" required>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+      <span class="dropzone-title" data-default="{{ 'Drop a new file to replace the dataset' if dataset else 'Drop your dataset here' }}">
+        {{ 'Drop a new file to replace the dataset' if dataset else 'Drop your dataset here' }}
+      </span>
+      <span class="muted">or <u>browse files</u> · {{ allowed_extensions | join(', ') }}</span>
+    </label>
+    <div class="upload-actions">
+      <button class="btn btn-primary" type="submit" id="upload-button" data-loading="Reading file…">Upload &amp; inspect</button>
+    </div>
+  </form>
+  {% if not dataset %}
+    <form method="post" action="{{ url_for('load_sample') }}" class="sample-form">
+      <span class="muted">No data at hand?</span>
+      <button class="btn btn-link" type="submit">Try the synthetic sample dataset (800 patients)</button>
+    </form>
+  {% endif %}
+</section>
+
+{% if dataset %}
+{# ----------------------------------------------------------------- Inspect #}
+<section class="card" id="inspect">
+  <div class="card-head">
+    <div>
+      <h2>2. Dataset inspection</h2>
+      <p class="muted">Check column types and missing values before specifying the model.</p>
+    </div>
+    {% if dataset.sheet_names | length > 1 %}
+      <form method="post" action="{{ url_for('change_sheet') }}" class="inline-form">
+        <label for="sheet-select" class="field-label">Worksheet</label>
+        <select id="sheet-select" name="sheet" data-autosubmit>
+          {% for name in dataset.sheet_names %}
+            <option value="{{ name }}" {{ 'selected' if name == dataset.sheet }}>{{ name }}</option>
+          {% endfor %}
+        </select>
+      </form>
+    {% endif %}
+  </div>
+
+  <div class="stat-row">
+    <div class="stat"><span class="stat-label">Rows (N)</span><span class="stat-value">{{ '{:,}'.format(summary.n_rows) }}</span></div>
+    <div class="stat"><span class="stat-label">Columns</span><span class="stat-value">{{ summary.n_cols }}</span></div>
+    <div class="stat"><span class="stat-label">Complete rows</span><span class="stat-value">{{ '{:,}'.format(summary.complete_rows) }}</span></div>
+    <div class="stat {{ 'stat-warn' if summary.total_missing_cells }}"><span class="stat-label">Missing cells</span><span class="stat-value">{{ '{:,}'.format(summary.total_missing_cells) }}</span></div>
+  </div>
+
+  <h3>Columns</h3>
+  <div class="table-wrap">
+    <table class="data-table columns-table">
+      <thead>
+        <tr><th>Column</th><th>Type</th><th>Unique</th><th>Missing</th><th>Example values</th></tr>
+      </thead>
+      <tbody>
+        {% for col in summary.columns %}
+          <tr>
+            <td class="col-name">{{ col.name }}</td>
+            <td><span class="badge badge-{{ col.kind }}">{{ col.kind }}</span></td>
+            <td class="num">{{ '{:,}'.format(col.n_unique) }}</td>
+            <td>
+              <div class="miss-cell">
+                <span class="num {{ 'text-warn' if col.n_missing }}">{{ col.n_missing }} ({{ '%.1f' | format(col.pct_missing) }}%)</span>
+                <span class="miss-bar"><span style="width: {{ [col.pct_missing, 100] | min }}%"></span></span>
+              </div>
+            </td>
+            <td class="muted truncate">{{ col.examples }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h3>First {{ [5, summary.n_rows] | min }} rows</h3>
+  <div class="table-wrap">{{ summary.preview_html | safe }}</div>
+</section>
+
+{# ----------------------------------------------------------------- Specify #}
+<section class="card" id="specify">
+  <div class="card-head">
+    <div>
+      <h2>3. Model specification</h2>
+      <p class="muted">Map the outcome and baseline covariates. Suggested columns are pre-selected.</p>
+    </div>
+  </div>
+
+  <script type="application/json" id="column-meta">{{ summary.columns | tojson }}</script>
+  <script type="application/json" id="form-state">{{ form_state | tojson }}</script>
+
+  <form method="post" action="{{ url_for('analyze') }}" id="model-form" class="model-form">
+    <div class="form-grid">
+      <div class="field">
+        <label class="field-label" for="target">Outcome (target) <span class="req">*</span></label>
+        <select id="target" name="target" required>
+          <option value="">Select outcome column…</option>
+          {% for col in summary.columns %}
+            <option value="{{ col.name }}" {{ 'selected' if col.name == form_state.target }}>{{ col.name }} ({{ col.kind }})</option>
+          {% endfor %}
+        </select>
+        <p class="hint" id="target-hint">Binary outcome, e.g. 30-day mortality.</p>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="event_value">Event value (coded as 1)</label>
+        <select id="event_value" name="event_value" disabled>
+          <option value="">Select an outcome first</option>
+        </select>
+        <p class="hint">The outcome level whose probability is modelled.</p>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="id_column">Patient ID column <span class="muted">(optional)</span></label>
+        <select id="id_column" name="id_column">
+          <option value="">None — use row number</option>
+          {% for col in summary.columns %}
+            <option value="{{ col.name }}" {{ 'selected' if col.name == form_state.id_column }}>{{ col.name }}</option>
+          {% endfor %}
+        </select>
+        <p class="hint">Exported with predictions so Model 2 can align the same patients.</p>
+      </div>
+    </div>
+
+    <div class="field">
+      <div class="field-label-row">
+        <span class="field-label">Covariates <span class="req">*</span></span>
+        <input type="search" id="covariate-filter" placeholder="Filter columns…" aria-label="Filter covariates">
+      </div>
+      <div class="covariate-list" id="covariate-list">
+        {% for col in summary.columns %}
+          {% set is_cat = not col.is_numeric %}
+          <div class="covariate-row" data-name="{{ col.name | lower }}" data-column="{{ col.name }}">
+            <label class="check">
+              <input type="checkbox" name="covariates" value="{{ col.name }}" {{ 'checked' if col.name in form_state.covariates }}>
+              <span class="covariate-name">{{ col.name }}</span>
+              <span class="badge badge-{{ col.kind }}">{{ col.kind }}</span>
+              {% if col.n_missing %}<span class="badge badge-warn" title="Missing values">{{ col.n_missing }} missing</span>{% endif %}
+            </label>
+            <label class="toggle" title="{{ 'Text columns are always treated as categorical' if is_cat else 'Dummy-code this numeric column instead of treating it as continuous' }}">
+              <input type="checkbox" name="categorical" value="{{ col.name }}"
+                {{ 'checked disabled' if is_cat else ('checked' if col.name in form_state.categorical) }}>
+              <span>Categorical</span>
+            </label>
+          </div>
+        {% endfor %}
+      </div>
+      <p class="hint">Categorical covariates are dummy-coded; the first level (alphabetical / lowest) is the reference.</p>
+    </div>
+
+    <div class="formula-box">
+      <span class="field-label">Model formula</span>
+      <code id="formula-preview">—</code>
+    </div>
+
+    <div class="alert alert-warning missing-banner" id="missing-banner" hidden>
+      <div>
+        <strong>Missing values in the selected model columns.</strong>
+        <span id="missing-banner-text"></span>
+        <ul id="missing-banner-list"></ul>
+      </div>
+    </div>
+
+    <fieldset class="field strategy">
+      <legend class="field-label">Missing-data handling</legend>
+      {% for key, label in strategies.items() %}
+        <label class="radio">
+          <input type="radio" name="missing_strategy" value="{{ key }}" {{ 'checked' if key == form_state.missing_strategy }}>
+          <span>{{ label }}</span>
+        </label>
+      {% endfor %}
+    </fieldset>
+
+    <div class="form-actions">
+      <button class="btn btn-primary btn-lg" type="submit" id="fit-button" data-loading="Fitting Model 1…">Run Model 1</button>
+      <span class="hint" id="form-error" role="alert"></span>
+    </div>
+  </form>
+</section>
+
+{# ------------------------------------------------------------ Missingness #}
+{% if missingness %}
+<section class="card" id="missingness">
+  <div class="card-head">
+    <div>
+      <h2>Missingness report</h2>
+      <p class="muted">
+        {{ '{:,}'.format(missingness.rows_with_missing) }} of {{ '{:,}'.format(missingness.n_rows) }} rows
+        ({{ '%.1f' | format(missingness.pct_rows_with_missing) }}%) have at least one missing value in
+        {{ missingness.columns | join(', ') }}. Complete-case analysis would use {{ '{:,}'.format(missingness.complete_rows) }} rows.
+      </p>
+    </div>
+  </div>
+  <div class="grid-2">
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Column</th><th>Missing</th><th>%</th></tr></thead>
+        <tbody>
+          {% for col in missingness.per_column %}
+            <tr><td>{{ col.name }}</td><td class="num">{{ col.n_missing }}</td><td class="num">{{ '%.1f' | format(col.pct_missing) }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Missing pattern (columns)</th><th>Rows</th><th>%</th></tr></thead>
+        <tbody>
+          {% for p in missingness.patterns %}
+            <tr><td>{{ p.columns }}</td><td class="num">{{ p.n_rows }}</td><td class="num">{{ '%.1f' | format(p.pct) }}</td></tr>
+          {% else %}
+            <tr><td colspan="3" class="muted">No missing values.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{# ---------------------------------------------------------------- Results #}
+{% if results %}
+<section id="results" class="results">
+  <div class="results-head">
+    <div>
+      <h2>4. Model 1 results</h2>
+      <p class="muted"><code>{{ results.formula }}</code> · event = <strong>{{ results.spec.target }} = {{ results.event_value }}</strong> · fitted {{ results.fitted_at }} UTC</p>
+    </div>
+    <a class="btn btn-primary" href="{{ url_for('export') }}">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4"/><path d="M4 18v2h16v-2"/></svg>
+      Download baseline metrics (.xlsx)
+    </a>
+  </div>
+
+  {% if results.warnings %}
+    <div class="alert alert-warning">
+      <div>
+        <strong>Model diagnostics</strong>
+        <ul>{% for w in results.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+      </div>
+    </div>
+  {% endif %}
+
+  <div class="metric-grid">
+    <article class="metric-card">
+      <span class="metric-label">Sample size (N) &amp; event rate</span>
+      <span class="metric-value">{{ '{:,}'.format(results.n) }}</span>
+      <span class="metric-sub">
+        Event rate <strong>{{ '%.1f' | format(results.event_rate * 100) }}%</strong>
+        ({{ '{:,}'.format(results.n_events) }} events)
+        {% if results.n_excluded %}· {{ '{:,}'.format(results.n_excluded) }} excluded{% endif %}
+      </span>
+    </article>
+    <article class="metric-card metric-accent">
+      <span class="metric-label">Baseline AUROC</span>
+      <span class="metric-value">{{ '%.3f' | format(results.auroc) }}</span>
+      <span class="metric-sub">
+        95% CI {{ '%.3f' | format(results.auroc_ci[0]) }}–{{ '%.3f' | format(results.auroc_ci[1]) }}
+        · <span class="pill">{{ auc_band(results.auroc) }}</span>
+      </span>
+    </article>
+    <article class="metric-card">
+      <span class="metric-label">Baseline log-likelihood (LL<sub>1</sub>)</span>
+      <span class="metric-value">{{ '%.3f' | format(results.ll1) }}</span>
+      <span class="metric-sub">df<sub>1</sub> = {{ results.df1 }} · LL<sub>null</sub> = {{ '%.3f' | format(results.ll_null) }}</span>
+    </article>
+  </div>
+
+  <div class="stat-row stat-row-compact">
+    <div class="stat"><span class="stat-label">LR χ² vs null</span><span class="stat-value">{{ '%.2f' | format(results.lr_chi2) }} <small>(df {{ results.df1 }}, p {{ results.lr_pvalue | pval }})</small></span></div>
+    <div class="stat"><span class="stat-label">McFadden R²</span><span class="stat-value">{{ '%.3f' | format(results.pseudo_r2) }}</span></div>
+    <div class="stat"><span class="stat-label">AIC / BIC</span><span class="stat-value">{{ '%.1f' | format(results.aic) }} / {{ '%.1f' | format(results.bic) }}</span></div>
+    <div class="stat"><span class="stat-label">Brier score</span><span class="stat-value">{{ '%.3f' | format(results.brier) }}</span></div>
+  </div>
+
+  <div class="grid-2">
+    <section class="card">
+      <h3>Adjusted odds ratios</h3>
+      <p class="muted small">Bold rows are statistically significant (p &lt; {{ significance }}). Intercept omitted.</p>
+      <div class="table-wrap">{{ view.or_table_html | safe }}</div>
+      {% set refs = results.encodings | selectattr('type', 'equalto', 'categorical') | list %}
+      {% if refs %}
+        <p class="muted small">Reference categories:
+          {% for e in refs %}<strong>{{ e.column }}</strong> = {{ e.reference }}{{ ', ' if not loop.last }}{% endfor %}.
+        </p>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <h3>Forest plot</h3>
+      <p class="muted small">Adjusted OR with 95% CI on a log scale; the dotted line marks OR = 1.</p>
+      {% if view.figures.forest %}
+        <div class="plot" id="forest-plot" role="img" aria-label="Forest plot of adjusted odds ratios"></div>
+      {% else %}
+        <p class="empty">No finite odds ratios to plot.</p>
+      {% endif %}
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h3>ROC curve</h3>
+        <p class="muted small">
+          Sensitivity versus 1 − specificity across all probability thresholds. Hover for thresholds.
+          Youden-optimal cut-off p ≥ {{ '%.3f' | format(results.youden.threshold) }}:
+          sensitivity {{ '%.3f' | format(results.youden.sensitivity) }}, specificity {{ '%.3f' | format(results.youden.specificity) }}.
+        </p>
+      </div>
+    </div>
+    <div class="plot plot-roc" id="roc-plot" role="img" aria-label="ROC curve, AUC {{ '%.3f' | format(results.auroc) }}"></div>
+  </section>
+
+  <script type="application/json" id="figure-data">{{ view.figures | tojson }}</script>
+
+  <section class="card">
+    <details>
+      <summary>Full coefficient table and statsmodels output</summary>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Term</th><th>β</th><th>SE</th><th>z</th><th>aOR</th><th>95% CI</th><th>p</th></tr></thead>
+          <tbody>
+            {% for row in results.or_table.to_dict('records') %}
+              <tr>
+                <td>{{ row['Term'] }}</td>
+                <td class="num">{{ row['Coefficient (β)'] | num(4) }}</td>
+                <td class="num">{{ row['Std. Error'] | num(4) }}</td>
+                <td class="num">{{ row['z'] | num(3) }}</td>
+                <td class="num">{{ row['Adjusted OR'] | num(3) }}</td>
+                <td class="num">{{ row['95% CI Lower'] | num(3) }} – {{ row['95% CI Upper'] | num(3) }}</td>
+                <td class="num">{{ row['p-value'] | pval }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <pre class="summary-text">{{ results.summary_text }}</pre>
+    </details>
+  </section>
+
+  <section class="card export-card">
+    <div>
+      <h3>Export for Model 2</h3>
+      <p class="muted">
+        The workbook contains <strong>Model1_Summary</strong> (LL<sub>1</sub>, df<sub>1</sub>, AUROC, N, coefficient dictionary),
+        <strong>Coefficients</strong>, <strong>Model1_Predictions</strong> (per-patient probabilities for paired ΔAUC / DeLong tests),
+        <strong>ROC_Curve</strong> and a <strong>README</strong> on running the LRT.
+      </p>
+    </div>
+    <a class="btn btn-primary" href="{{ url_for('export') }}">Download .xlsx</a>
+  </section>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+{% endblock %}
