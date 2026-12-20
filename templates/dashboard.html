@@ -73,12 +73,12 @@
     <span class="metric-label">ΔAUC improvement</span>
     <span class="metric-value">{{ signed(results.delta_auc) }}</span>
     <span class="metric-sub">95% CI {{ signed(results.delong.ci_lower) }} to {{ signed(results.delong.ci_upper) }}</span>
-    <span class="metric-sub">DeLong paired test p = {{ results.delong.p_value | pval }}</span>
+    <span class="metric-sub">DeLong paired test {{ results.delong.p_value | ptext }}</span>
   </article>
   <article class="metric-card {{ 'metric-lrt-sig' if lrt_sig else '' }}">
     <span class="metric-label">Likelihood ratio test</span>
     <span class="metric-value">χ² = {{ '%.2f' | format(lrt.lr_stat) }}</span>
-    <span class="metric-sub">df = {{ lrt.df_diff }} · <span class="{{ 'p-sig' if lrt_sig }}">p = {{ lrt.p_value | pval }}</span></span>
+    <span class="metric-sub">df = {{ lrt.df_diff }} · <span class="{{ 'p-sig' if lrt_sig }}">{{ lrt.p_value | ptext }}</span></span>
     <span class="metric-sub verdict">
       {% if lrt_sig %}Clusters significantly improve model fit{% else %}No significant improvement in fit{% endif %}
     </span>
@@ -96,7 +96,7 @@
       <tbody>
         <tr><td>Log-likelihood (LL)</td><td class="num">{{ m1.ll | num }}</td><td class="num">{{ m2.ll | num }}</td><td class="num">{{ signed(lrt.ll_diff) }}</td></tr>
         <tr><td>Degrees of freedom (df)</td><td class="num">{{ m1.df }}</td><td class="num">{{ m2.df }}</td><td class="num">{{ lrt.df_diff }}</td></tr>
-        <tr><td>LR statistic 2 × (LL<sub>2</sub> − LL<sub>1</sub>)</td><td></td><td></td><td class="num"><strong>{{ lrt.lr_stat | num }}</strong> (p {{ lrt.p_value | pval }})</td></tr>
+        <tr><td>LR statistic 2 × (LL<sub>2</sub> − LL<sub>1</sub>)</td><td></td><td></td><td class="num"><strong>{{ lrt.lr_stat | num }}</strong> ({{ lrt.p_value | ptext }})</td></tr>
         <tr><td>AUROC</td><td class="num">{{ m1.auroc | num }}</td><td class="num">{{ m2.auroc | num }}</td><td class="num">{{ signed(results.delta_auc) }}</td></tr>
         <tr><td>AIC (lower is better)</td><td class="num">{{ m1.aic | num(1) }}</td><td class="num">{{ m2.aic | num(1) }}</td><td class="num">{{ signed(m2.aic - m1.aic, 1) }}</td></tr>
         <tr><td>BIC (lower is better)</td><td class="num">{{ m1.bic | num(1) }}</td><td class="num">{{ m2.bic | num(1) }}</td><td class="num">{{ signed(m2.bic - m1.bic, 1) }}</td></tr>

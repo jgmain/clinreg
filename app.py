@@ -988,6 +988,11 @@ def format_p_value(value: Any) -> str:
     return "< 0.001" if value < 0.001 else f"{value:.3f}"
 
 
+def format_p_text(value: Any) -> str:
+    formatted = format_p_value(value)
+    return f"p {formatted}" if formatted.startswith("<") else f"p = {formatted}"
+
+
 def _or_cell(table: pd.DataFrame, term: str) -> dict[str, Any] | None:
     rows = table.loc[table["Term"] == term]
     if rows.empty:
@@ -1253,6 +1258,7 @@ def _export_name(results: dict[str, Any], suffix: str) -> str:
 
 app.add_template_filter(format_number, "num")
 app.add_template_filter(format_p_value, "pval")
+app.add_template_filter(format_p_text, "ptext")
 
 
 @app.context_processor

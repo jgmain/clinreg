@@ -1,41 +1,68 @@
-# Stage 2 · Model 1 — Baseline Logistic Regression
+# Stage 2 · Hierarchical Logistic Regression (Model 1 vs Model 2)
 
-A Flask web app for fitting the **baseline multivariable logistic regression (Model 1)** of a Stage 2
-analysis. Upload a master patient dataset, map the outcome and standard clinical covariates
-(Age, Gender, CCI Score), check missingness, fit the model, and export the baseline metrics that
-Model 2 needs for the **Likelihood Ratio Test (LRT)** and **ΔAUC** comparison.
+A Flask dashboard for the Stage 2 analysis. Upload one master patient dataset, choose the outcome, the baseline
+confounders and the phenotype cluster columns (e.g. Dx, Rx, MPI) with a reference cluster for each, then fit:
 
-## Features
+- **Model 1 (baseline):** `Logit(y, baseline confounders)`
+- **Model 2 (full):** `Logit(y, baseline confounders + cluster dummy terms)`
 
-- **Upload & inspection**: `.xlsx`, `.xls` and `.csv` uploads by drag-and-drop, up to 50 MB. Multi-sheet
-  workbooks have a worksheet picker. The app shows N, column types, unique counts, missing values per column and
-  the first 5 rows.
-- **Column mapping**: you choose the outcome and the event value coded as 1. Covariates are picked from a
-  filterable checklist, and each can be marked categorical. An optional patient ID column is carried into the
-  export. Age, Gender, CCI and outcome-like columns are pre-selected.
-- **Missing data**: a live warning banner appears when the selected columns contain missing values. You can run a
-  **complete-case analysis** or generate a **missingness report** with per-column counts and missing patterns
-  without fitting.
-- **Model**: `statsmodels.api.Logit` on `Target ~ Covariate_1 + Covariate_2 + …`. Categorical covariates are
-  treatment-coded, with the first sorted level as the reference.
-  - Adjusted odds ratios `exp(β)`, 95% CIs `exp(conf_int())` and p-values
-  - Baseline log-likelihood **LL₁** and degrees of freedom **df₁**
-  - **AUROC** via `sklearn.metrics.roc_auc_score`, with a Hanley–McNeil 95% CI
-  - Also LL_null, LR χ² against the null model, McFadden R², AIC/BIC, the Brier score and the Youden-optimal
-    threshold
-- **Safeguards**: the app checks for a non-binary outcome, constant or perfectly collinear covariates, too few rows,
-  non-convergence, separation and low events-per-variable (EPV < 10).
-- **Dashboard**: three metric cards (N and event rate, AUROC, LL₁), a styled pandas OR table with p < 0.05 rows
-  in bold, an interactive Plotly ROC curve and a forest plot.
-- **Excel export** for Model 2:
+Both models are fitted on the **same complete-case rows**, so they are nested. The app then reports the
+**Likelihood Ratio Test** and the **discrimination gain (ΔAUC)**.
 
-  | Sheet | Contents |
-  | --- | --- |
-  | `Model1_Summary` | `Metric` / `Value` / `Description` rows: `LL1`, `df1`, `N`, `AUROC` (+ CI), events, AIC/BIC, `coefficients_json`, … |
-  | `Coefficients` | Term, β, SE, z, adjusted OR, 95% CI, p-value |
-  | `Model1_Predictions` | Patient ID (or row number), observed outcome, predicted probability, logit |
-  | `ROC_Curve` | Threshold, FPR, TPR |
-  | `README` | How to compute the LRT and ΔAUC in Model 2 |
+## Workflow
+
+1. **Upload:** drag and drop `.xlsx`, `.xls` or `.csv` up to 50 MB. Multi-sheet workbooks have a worksheet picker.
+   The inspection panel shows N, column types, unique levels, missing values and the first 5 rows.
+2. **Configure:**
+   - **Dependent variable (y):** a binary outcome such as `fu1ybin` (12-month mortality), plus the value coded
+     as the event.
+   - **Baseline confounders (X₁):** a checklist, e.g. Age, Gender, CCI Score. Text columns are dummy-coded with
+     the first level as the reference.
+   - **Phenotype cluster variables (X₂):** a checklist with a **reference cluster dropdown** for each column. The
+     dropdown shows the n of every cluster.
+   - **Missing data:** a live banner flags missing values in any model column. You can run a complete-case
+     analysis or generate a missingness report.
+3. **Dashboard** (`/dashboard`):
+   - **Summary cards:** Model 1 AUROC, Model 2 AUROC, ΔAUC (green when positive) and the LRT χ² and p-value
+     (bold green when p < 0.05)
+   - **Fit comparison:** LL, df, LR statistic, AUROC, AIC, BIC, McFadden R² and Brier score side by side
+   - **Overlaid ROC curves:** blue for Model 1, red for Model 2 and dashed grey for chance, using interactive
+     Plotly
+   - **Forest plot:** adjusted ORs from both models on a log scale
+   - **Side-by-side OR table:** aOR (95% CI) and p for each model, grouped by confounders and by cluster domain.
+     Reference rows show n and events, and significant cluster effects are highlighted.
+4. **Export:**
+   - `GET /export_summary`: structured CSV, described below
+   - `GET /export`: Excel workbook with Summary, per-model coefficients, per-patient predictions from both models,
+     and the ROC curves
+
+## Statistics
+
+| Quantity | Computation |
+| --- | --- |
+| Cluster encoding | `pd.get_dummies(cluster, drop_first=False)`, then the selected reference column is dropped |
+| Odds ratios, 95% CI, p | `exp(params)`, `exp(conf_int())`, `pvalues` from `statsmodels.api.Logit` |
+| LL₁, LL₂ / df₁, df₂ | `result.llf` / `result.df_model` (predictors excluding the intercept) |
+| LRT | `ll_diff = LL₂ − LL₁`, `LR_stat = 2 × ll_diff`, `df_diff = df₂ − df₁`, `p = scipy.stats.chi2.sf(LR_stat, df_diff)` |
+| AUROC | `sklearn.metrics.roc_auc_score` (apparent), Hanley–McNeil 95% CI |
+| ΔAUC | `AUC₂ − AUC₁`, with a paired DeLong 95% CI and p-value |
+
+For nested models the LRT is the primary test of added value. DeLong is conservative in that setting and is
+shown for reference. The app also warns about low events per variable, cluster levels without events
+(separation), non-convergence and collinear predictors.
+
+### Summary CSV layout
+
+There is one row per item, with these columns: `section, item, description, model_1_estimate, model_1_ci_lower,
+model_1_ci_upper, model_1_p_value, model_2_estimate, model_2_ci_lower, model_2_ci_upper, model_2_p_value,
+comparison`. The sections are:
+
+- **`study`:** source file, outcome, formulas and exclusions
+- **`model_fit`:** N, events, LL, df, AIC, BIC, R² and Brier score; `comparison` holds Model 2 − Model 1
+- **`discrimination`:** AUROC with CIs; `comparison` holds ΔAUC
+- **`comparison`:** LR statistic, df, p and ΔAUC with its DeLong CI and p-value
+- **`odds_ratio`:** the adjusted OR, CI and p for each term in each model; reference clusters are listed with
+  OR = 1
 
 ## Run locally
 
@@ -50,9 +77,9 @@ flask --app app run --port 5051 --debug
 # open http://127.0.0.1:5051
 ```
 
-To try the app without your own data, click **Try the synthetic sample dataset**. It loads 800 synthetic patients
-with Age, Gender, CCI_Score, BMI, Admission_Type, Frailty_Index and Mortality_30d, plus some missing values. To
-regenerate it, run `python scripts/generate_sample_data.py`.
+To try the app without your own data, click **Try the synthetic sample cohort**. It loads 1,200 synthetic patients
+with Age, Gender, CCI_Score, Dx_Cluster, Rx_Cluster, MPI_Cluster and `fu1ybin`. To regenerate it, run
+`python scripts/generate_sample_data.py`.
 
 ## Production
 
@@ -66,23 +93,8 @@ gunicorn --workers 2 --bind 0.0.0.0:8000 app:app
 | `MAX_UPLOAD_MB` | `50` | Maximum upload size |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
-Each browser session gets a private workspace under `instance/workspaces/`. Workspace files are deleted after
-24 hours. If you run several app servers, they must share `instance/`.
-
-## Using the export in Model 2
-
-```python
-import pandas as pd
-from scipy.stats import chi2
-
-m1 = pd.read_excel("model1_baseline.xlsx", sheet_name="Model1_Summary", index_col="Metric")["Value"]
-lr = 2 * (ll2 - float(m1["LL1"]))
-p_lrt = chi2.sf(lr, df2 - int(m1["df1"]))
-delta_auc = auc2 - float(m1["AUROC"])
-```
-
-The LRT is only valid for nested models fitted on the **same rows**. Use `Model1_Predictions` to align patients,
-and use it for a paired DeLong test of ΔAUC.
+Uploaded datasets and results are stored per browser session in `uploads/` and deleted after 24 hours. If you run
+several app servers, they must share that directory.
 
 ## Tests
 
@@ -94,10 +106,16 @@ python -m pytest -q
 ## Project layout
 
 ```
-app.py                  Flask app: loading, inspection, preprocessing, modelling, plots, export, routes
-templates/              Jinja templates (base, index, error)
-static/                 styles.css, app.js (form behaviour, missingness banner, Plotly rendering)
-sample_data/            Synthetic master patient dataset
-scripts/                Sample data generator
-tests/                  pytest suite
+app.py                          Flask app: loading, inspection, encoding, both models, LRT/ΔAUC, plots, exports, routes
+requirements.txt
+templates/
+  base.html                     Layout, header and navigation
+  index.html                    Upload, inspection and model configuration
+  dashboard.html                Comparison cards, fit table, ROC/forest plots and OR table
+  _missingness_tables.html      Shared missingness tables
+static/                         styles.css, app.js (form logic, missingness banner, Plotly rendering)
+uploads/                        Per-session working files (git-ignored)
+sample_data/stage2_cohort.csv   Synthetic sample cohort
+scripts/generate_sample_data.py
+tests/test_app.py               pytest suite
 ```
