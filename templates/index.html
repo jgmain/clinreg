@@ -269,7 +269,7 @@
   <div class="results-head">
     <div>
       <h2>4. Model 1 results</h2>
-      <p class="muted"><code>{{ results.formula }}</code> · event = <strong>{{ results.spec.target }} = {{ results.event_value }}</strong> · fitted {{ results.fitted_at }} UTC</p>
+      <p class="muted"><code>{{ results.formula }}</code> · event = <strong>{{ results.spec.target }} = {{ results.event_value }}</strong> · fitted {{ results.fitted_at[:16] | replace('T', ' ') }} UTC</p>
     </div>
     <a class="btn btn-primary" href="{{ url_for('export') }}">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4"/><path d="M4 18v2h16v-2"/></svg>
@@ -318,17 +318,27 @@
     <div class="stat"><span class="stat-label">Brier score</span><span class="stat-value">{{ '%.3f' | format(results.brier) }}</span></div>
   </div>
 
-  <div class="grid-2">
+  <section class="card">
+    <h3>Adjusted odds ratios</h3>
+    <p class="muted small">Bold, shaded rows are statistically significant (p &lt; {{ significance }}). Intercept omitted.</p>
+    <div class="table-wrap">{{ view.or_table_html | safe }}</div>
+    {% set refs = results.encodings | selectattr('type', 'equalto', 'categorical') | list %}
+    {% if refs %}
+      <p class="muted small ref-note">Reference categories:
+        {% for e in refs %}<strong>{{ e.column }}</strong> = {{ e.reference }}{{ ', ' if not loop.last }}{% endfor %}.
+      </p>
+    {% endif %}
+  </section>
+
+  <div class="grid-2 grid-results">
     <section class="card">
-      <h3>Adjusted odds ratios</h3>
-      <p class="muted small">Bold rows are statistically significant (p &lt; {{ significance }}). Intercept omitted.</p>
-      <div class="table-wrap">{{ view.or_table_html | safe }}</div>
-      {% set refs = results.encodings | selectattr('type', 'equalto', 'categorical') | list %}
-      {% if refs %}
-        <p class="muted small">Reference categories:
-          {% for e in refs %}<strong>{{ e.column }}</strong> = {{ e.reference }}{{ ', ' if not loop.last }}{% endfor %}.
-        </p>
-      {% endif %}
+      <h3>ROC curve</h3>
+      <p class="muted small">
+        Sensitivity vs 1 − specificity across all thresholds (hover for values). Youden-optimal cut-off
+        p ≥ {{ '%.3f' | format(results.youden.threshold) }}: sensitivity {{ '%.3f' | format(results.youden.sensitivity) }},
+        specificity {{ '%.3f' | format(results.youden.specificity) }}.
+      </p>
+      <div class="plot plot-roc" id="roc-plot" role="img" aria-label="ROC curve, AUC {{ '%.3f' | format(results.auroc) }}"></div>
     </section>
 
     <section class="card">
@@ -341,20 +351,6 @@
       {% endif %}
     </section>
   </div>
-
-  <section class="card">
-    <div class="card-head">
-      <div>
-        <h3>ROC curve</h3>
-        <p class="muted small">
-          Sensitivity versus 1 − specificity across all probability thresholds. Hover for thresholds.
-          Youden-optimal cut-off p ≥ {{ '%.3f' | format(results.youden.threshold) }}:
-          sensitivity {{ '%.3f' | format(results.youden.sensitivity) }}, specificity {{ '%.3f' | format(results.youden.specificity) }}.
-        </p>
-      </div>
-    </div>
-    <div class="plot plot-roc" id="roc-plot" role="img" aria-label="ROC curve, AUC {{ '%.3f' | format(results.auroc) }}"></div>
-  </section>
 
   <script type="application/json" id="figure-data">{{ view.figures | tojson }}</script>
 

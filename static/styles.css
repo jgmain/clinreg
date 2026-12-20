@@ -39,7 +39,10 @@ h3 { font-size: 1rem; margin-top: 20px; margin-bottom: 8px; }
 .card > h3:first-child, .card-head h3 { margin-top: 0; }
 p { margin: 0 0 8px; }
 code { font-family: var(--mono); font-size: 0.88em; background: #f3f4f6; padding: 1px 6px; border-radius: 5px; }
-svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+.btn svg, .file-chip svg, .dropzone svg, .brand-mark svg {
+  width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
+}
 
 .container { width: 100%; max-width: 1180px; margin: 0 auto; padding: 0 20px; }
 .muted { color: var(--muted); }
@@ -93,6 +96,9 @@ main.container { padding-top: 24px; padding-bottom: 32px; }
 .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .grid-2 > .card { margin-bottom: 0; }
+.grid-results { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
+.or-table td:first-child { min-width: 180px; }
+.ref-note { margin-top: 10px; }
 .results .grid-2 { margin-bottom: 20px; }
 
 /* ---------------------------------------------------------------- Buttons */
@@ -243,7 +249,7 @@ select:disabled { background: #f9fafb; color: var(--muted); }
 .metric-accent { background: linear-gradient(135deg, #4f46e5, #6d28d9); border-color: transparent; color: #fff; }
 .metric-accent .metric-label, .metric-accent .metric-sub { color: rgba(255, 255, 255, 0.82); }
 .plot { width: 100%; min-height: 240px; }
-.plot-roc { max-width: 640px; margin: 0 auto; }
+.plot-roc { max-width: 560px; margin: 0 auto; }
 details summary { cursor: pointer; font-weight: 600; }
 details[open] summary { margin-bottom: 12px; }
 .summary-text { font-family: var(--mono); font-size: 0.78rem; background: #0f172a; color: #e2e8f0; padding: 16px; border-radius: var(--radius-sm); overflow-x: auto; margin-top: 16px; }
@@ -255,7 +261,7 @@ details[open] summary { margin-bottom: 12px; }
 /* ------------------------------------------------------------- Responsive */
 @media (max-width: 960px) {
   .form-grid { grid-template-columns: 1fr 1fr; }
-  .grid-2 { grid-template-columns: 1fr; }
+  .grid-2, .grid-results { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
   body { font-size: 14px; }

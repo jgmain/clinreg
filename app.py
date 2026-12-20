@@ -870,8 +870,12 @@ def styled_odds_ratio_html(or_table: pd.DataFrame) -> str:
 
     styler = (
         display.style.apply(bold_significant, axis=1)
-        .format({c: format_number for c in ("Adjusted OR", "95% CI Lower", "95% CI Upper")})
-        .format({"p-value": format_p_value})
+        .format({
+            "Adjusted OR": format_number,
+            "95% CI Lower": format_number,
+            "95% CI Upper": format_number,
+            "p-value": format_p_value,
+        })
         .hide(axis="index")
         .set_table_attributes('class="data-table or-table"')
     )
@@ -924,9 +928,9 @@ def roc_figure(results: dict[str, Any]) -> dict[str, Any]:
         )
     )
     fig.update_layout(
-        font=_PLOT_FONT, margin=dict(l=60, r=20, t=20, b=55), height=420,
+        font=_PLOT_FONT, margin=dict(l=60, r=20, t=20, b=55), height=460,
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white",
-        legend=dict(x=0.98, y=0.04, xanchor="right", yanchor="bottom",
+        legend=dict(x=0.99, y=0.02, xanchor="right", yanchor="bottom", font=dict(size=11),
                     bgcolor="rgba(255,255,255,0.9)", bordercolor="#e5e7eb", borderwidth=1),
         xaxis=dict(title="1 − Specificity (False Positive Rate)", range=[-0.01, 1.01],
                    gridcolor="#f1f5f9", zeroline=False, constrain="domain"),
@@ -967,7 +971,7 @@ def forest_figure(results: dict[str, Any]) -> dict[str, Any] | None:
     )
     fig.add_vline(x=1, line=dict(color="#ef4444", dash="dot", width=1.5))
     fig.update_layout(
-        font=_PLOT_FONT, height=max(240, 70 + 48 * len(table)),
+        font=_PLOT_FONT, height=max(320, 70 + 48 * len(table)),
         margin=dict(l=10, r=20, t=20, b=55), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white",
         xaxis=dict(title="Adjusted odds ratio (log scale, 95% CI)", type="log", gridcolor="#f1f5f9"),
         yaxis=dict(automargin=True, gridcolor="#f8fafc"), showlegend=False,
