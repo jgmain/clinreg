@@ -1,0 +1,24 @@
+<div class="grid-2">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead><tr><th>Column</th><th>Missing</th><th>%</th></tr></thead>
+      <tbody>
+        {% for col in missingness.per_column %}
+          <tr><td>{{ col.name }}</td><td class="num">{{ col.n_missing }}</td><td class="num">{{ '%.1f' | format(col.pct_missing) }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead><tr><th>Missing pattern (columns)</th><th>Rows</th><th>%</th></tr></thead>
+      <tbody>
+        {% for p in missingness.patterns %}
+          <tr><td>{{ p.columns }}</td><td class="num">{{ p.n_rows }}</td><td class="num">{{ '%.1f' | format(p.pct) }}</td></tr>
+        {% else %}
+          <tr><td colspan="3" class="muted">No missing values.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>

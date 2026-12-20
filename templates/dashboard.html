@@ -1,0 +1,208 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · Stage 2 Model 1 vs Model 2{% endblock %}
+
+{% macro or_ci(cell) -%}
+  {%- if cell -%}
+    {{ cell.or | num }} <span class="ci">({{ cell.lower | num }}–{{ cell.upper | num }})</span>
+  {%- else -%}<span class="muted">—</span>{%- endif -%}
+{%- endmacro %}
+
+{% macro signed(value, digits=3) -%}
+  {{ '+' if value > 0 else '' }}{{ value | num(digits) }}
+{%- endmacro %}
+
+{% block head %}<script src="{{ url_for('plotly_js') }}" defer></script>{% endblock %}
+
+{% block content %}
+{% set m1 = results.model1 %}
+{% set m2 = results.model2 %}
+{% set lrt = results.lrt %}
+{% set lrt_sig = lrt.p_value < significance %}
+
+<div class="results-head">
+  <div>
+    <p class="eyebrow">Stage 2 · Hierarchical logistic regression</p>
+    <h1>Model 1 vs Model 2</h1>
+    <p class="muted">
+      {{ results.source.filename }}{% if results.source.sheet %} · {{ results.source.sheet }}{% endif %}
+      · N = {{ '{:,}'.format(results.n) }} ({{ '{:,}'.format(results.n_events) }} events, {{ '%.1f' | format(results.event_rate * 100) }}%)
+      {% if results.n_excluded %}· {{ '{:,}'.format(results.n_excluded) }} rows excluded for missing data{% endif %}
+      · fitted {{ results.fitted_at[:16] | replace('T', ' ') }} UTC
+    </p>
+  </div>
+  <div class="head-actions">
+    <a class="btn btn-ghost" href="{{ url_for('index', _anchor='specify') }}">Edit models</a>
+    <a class="btn btn-ghost" href="{{ url_for('export_workbook') }}">Full workbook (.xlsx)</a>
+    <a class="btn btn-primary" href="{{ url_for('export_summary') }}">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4"/><path d="M4 18v2h16v-2"/></svg>
+      Download summary (CSV)
+    </a>
+  </div>
+</div>
+
+<div class="formula-box formula-box-dash">
+  <div><span class="field-label"><span class="dot dot-m1"></span>Model 1</span> <code>{{ results.formula_model1 }}</code></div>
+  <div><span class="field-label"><span class="dot dot-m2"></span>Model 2</span> <code>{{ results.formula_model2 }}</code></div>
+  <div class="muted small">Event: <strong>{{ results.spec.target }} = {{ results.event_value }}</strong> (vs {{ results.non_event_value }})</div>
+</div>
+
+{% if results.warnings %}
+  <div class="alert alert-warning">
+    <div>
+      <strong>Model diagnostics</strong>
+      <ul>{% for w in results.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+    </div>
+  </div>
+{% endif %}
+
+{# ---------------------------------------------------------- Summary cards #}
+<div class="metric-grid metric-grid-4">
+  <article class="metric-card metric-m1">
+    <span class="metric-label"><span class="dot dot-m1"></span>Model 1 AUROC</span>
+    <span class="metric-value">{{ '%.3f' | format(m1.auroc) }}</span>
+    <span class="metric-sub">95% CI {{ '%.3f' | format(m1.auroc_ci[0]) }}–{{ '%.3f' | format(m1.auroc_ci[1]) }}</span>
+    <span class="metric-sub">LL<sub>1</sub> = {{ '%.2f' | format(m1.ll) }} · df<sub>1</sub> = {{ m1.df }}</span>
+  </article>
+  <article class="metric-card metric-m2">
+    <span class="metric-label"><span class="dot dot-m2"></span>Model 2 AUROC</span>
+    <span class="metric-value">{{ '%.3f' | format(m2.auroc) }}</span>
+    <span class="metric-sub">95% CI {{ '%.3f' | format(m2.auroc_ci[0]) }}–{{ '%.3f' | format(m2.auroc_ci[1]) }}</span>
+    <span class="metric-sub">LL<sub>2</sub> = {{ '%.2f' | format(m2.ll) }} · df<sub>2</sub> = {{ m2.df }}</span>
+  </article>
+  <article class="metric-card {{ 'metric-positive' if results.delta_auc > 0 else 'metric-neutral' }}">
+    <span class="metric-label">ΔAUC improvement</span>
+    <span class="metric-value">{{ signed(results.delta_auc) }}</span>
+    <span class="metric-sub">95% CI {{ signed(results.delong.ci_lower) }} to {{ signed(results.delong.ci_upper) }}</span>
+    <span class="metric-sub">DeLong paired test p = {{ results.delong.p_value | pval }}</span>
+  </article>
+  <article class="metric-card {{ 'metric-lrt-sig' if lrt_sig else '' }}">
+    <span class="metric-label">Likelihood ratio test</span>
+    <span class="metric-value">χ² = {{ '%.2f' | format(lrt.lr_stat) }}</span>
+    <span class="metric-sub">df = {{ lrt.df_diff }} · <span class="{{ 'p-sig' if lrt_sig }}">p = {{ lrt.p_value | pval }}</span></span>
+    <span class="metric-sub verdict">
+      {% if lrt_sig %}Clusters significantly improve model fit{% else %}No significant improvement in fit{% endif %}
+    </span>
+  </article>
+</div>
+
+{# ------------------------------------------------------- Fit statistics #}
+<section class="card">
+  <h3>Model fit comparison</h3>
+  <div class="table-wrap">
+    <table class="data-table fit-table">
+      <thead>
+        <tr><th>Statistic</th><th><span class="dot dot-m1"></span>Model 1</th><th><span class="dot dot-m2"></span>Model 2</th><th>Difference (M2 − M1)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Log-likelihood (LL)</td><td class="num">{{ m1.ll | num }}</td><td class="num">{{ m2.ll | num }}</td><td class="num">{{ signed(lrt.ll_diff) }}</td></tr>
+        <tr><td>Degrees of freedom (df)</td><td class="num">{{ m1.df }}</td><td class="num">{{ m2.df }}</td><td class="num">{{ lrt.df_diff }}</td></tr>
+        <tr><td>LR statistic 2 × (LL<sub>2</sub> − LL<sub>1</sub>)</td><td></td><td></td><td class="num"><strong>{{ lrt.lr_stat | num }}</strong> (p {{ lrt.p_value | pval }})</td></tr>
+        <tr><td>AUROC</td><td class="num">{{ m1.auroc | num }}</td><td class="num">{{ m2.auroc | num }}</td><td class="num">{{ signed(results.delta_auc) }}</td></tr>
+        <tr><td>AIC (lower is better)</td><td class="num">{{ m1.aic | num(1) }}</td><td class="num">{{ m2.aic | num(1) }}</td><td class="num">{{ signed(m2.aic - m1.aic, 1) }}</td></tr>
+        <tr><td>BIC (lower is better)</td><td class="num">{{ m1.bic | num(1) }}</td><td class="num">{{ m2.bic | num(1) }}</td><td class="num">{{ signed(m2.bic - m1.bic, 1) }}</td></tr>
+        <tr><td>McFadden pseudo R²</td><td class="num">{{ m1.pseudo_r2 | num }}</td><td class="num">{{ m2.pseudo_r2 | num }}</td><td class="num">{{ signed(m2.pseudo_r2 - m1.pseudo_r2) }}</td></tr>
+        <tr><td>Brier score (lower is better)</td><td class="num">{{ m1.brier | num }}</td><td class="num">{{ m2.brier | num }}</td><td class="num">{{ signed(m2.brier - m1.brier) }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{# ------------------------------------------------------------------ Plots #}
+<div class="grid-2 grid-results">
+  <section class="card">
+    <h3>Overlaid ROC curves</h3>
+    <p class="muted small">Sensitivity vs 1 − specificity across all thresholds. Hover for thresholds; click legend entries to toggle.</p>
+    <div class="plot plot-roc" id="roc-plot" role="img"
+         aria-label="ROC curves: Model 1 AUC {{ '%.3f' | format(m1.auroc) }}, Model 2 AUC {{ '%.3f' | format(m2.auroc) }}"></div>
+  </section>
+  <section class="card">
+    <h3>Adjusted odds ratios</h3>
+    <p class="muted small">95% CIs on a log scale; the dotted line marks OR = 1.</p>
+    {% if view.figures.forest %}
+      <div class="plot" id="forest-plot" role="img" aria-label="Forest plot of adjusted odds ratios for both models"></div>
+    {% else %}
+      <p class="empty">No finite odds ratios to plot.</p>
+    {% endif %}
+  </section>
+</div>
+<script type="application/json" id="figure-data">{{ view.figures | tojson }}</script>
+
+{# ----------------------------------------------------------- OR table #}
+<section class="card">
+  <div class="card-head">
+    <div>
+      <h3>Side-by-side odds ratio comparison</h3>
+      <p class="muted small">Adjusted OR (95% CI). Significant cluster effects (p &lt; {{ significance }}) are highlighted;
+        significant confounders are in bold. Intercepts omitted.</p>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table compare-table">
+      <thead>
+        <tr>
+          <th>Predictor</th>
+          <th class="th-m1">Model 1 aOR (95% CI)</th><th class="th-m1">p</th>
+          <th class="th-m2">Model 2 aOR (95% CI)</th><th class="th-m2">p</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in view.rows %}
+          {% if row.kind == 'group' %}
+            <tr class="group-row"><td colspan="5">{{ row.label }}</td></tr>
+          {% elif row.kind == 'reference' %}
+            <tr class="ref-row">
+              <td>{{ row.label }} <span class="badge">reference</span> <span class="muted small">n = {{ row.n }}, {{ row.events }} events</span></td>
+              <td></td><td></td><td class="num">1.00 (ref)</td><td></td>
+            </tr>
+          {% else %}
+            {% set sig1 = row.m1 and row.m1.significant %}
+            {% set sig2 = row.m2 and row.m2.significant %}
+            <tr class="{{ 'cluster-sig' if row.role == 'cluster' and sig2 }}">
+              <td>
+                {{ row.label }}
+                {% if row.role == 'cluster' %}<span class="muted small">n = {{ row.n }}, {{ row.events }} events</span>{% endif %}
+              </td>
+              <td class="num {{ 'sig' if sig1 }}">{{ or_ci(row.m1) }}</td>
+              <td class="num {{ 'sig' if sig1 }}">{{ row.m1.p | pval if row.m1 else '' }}</td>
+              <td class="num {{ 'sig' if sig2 }}">{{ or_ci(row.m2) }}</td>
+              <td class="num {{ 'sig' if sig2 }}">{{ row.m2.p | pval if row.m2 else '' }}</td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{# ------------------------------------------------------- Details #}
+<section class="card">
+  <details>
+    <summary>Full statsmodels output for both models</summary>
+    <h3><span class="dot dot-m1"></span>Model 1</h3>
+    <pre class="summary-text">{{ m1.summary_text }}</pre>
+    <h3><span class="dot dot-m2"></span>Model 2</h3>
+    <pre class="summary-text">{{ m2.summary_text }}</pre>
+  </details>
+</section>
+
+{% if missingness %}
+<section class="card">
+  <details>
+    <summary>Missing data excluded by the complete-case analysis ({{ '{:,}'.format(missingness.rows_with_missing) }} rows)</summary>
+    {% include "_missingness_tables.html" %}
+  </details>
+</section>
+{% endif %}
+
+<section class="card methods-card">
+  <h3>Methods</h3>
+  <p class="muted small">
+    Both models are multivariable logistic regressions fitted by maximum likelihood (<code>statsmodels.api.Logit</code>) on the same
+    {{ '{:,}'.format(results.n) }} complete cases. Cluster variables were one-hot encoded (<code>pd.get_dummies</code>) and the
+    selected reference cluster was dropped. The likelihood ratio test compares the nested models:
+    LR = 2 × (LL<sub>2</sub> − LL<sub>1</sub>) ~ χ²(df<sub>2</sub> − df<sub>1</sub>). AUROCs are apparent (in-sample) values from
+    <code>roc_auc_score</code>, with Hanley–McNeil 95% CIs. The ΔAUC CI and p-value use the paired DeLong method. For nested models the LRT is
+    the primary test; DeLong is conservative in this setting and is reported for reference.
+  </p>
+</section>
+{% endblock %}

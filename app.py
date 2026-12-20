@@ -1,11 +1,11 @@
 """
-Stage 2 · Model 1 — Baseline Logistic Regression web application.
+Stage 2 · Hierarchical Logistic Regression web application.
 
-Researchers upload a master patient dataset (.xlsx / .xls / .csv), map the
-outcome and baseline covariates (e.g. Age, Gender, CCI Score), fit a
-multivariable logistic regression with statsmodels, evaluate discrimination
-(AUROC) and export the baseline metrics that Model 2 needs for the
-Likelihood Ratio Test (LRT) and ΔAUC comparison.
+Researchers upload one master patient dataset (.xlsx / .xls / .csv), choose the
+outcome, baseline confounders (Model 1) and phenotype cluster variables with a
+reference cluster for each (added in Model 2). Both models are fitted on the
+same complete-case rows with statsmodels, then compared with a Likelihood Ratio
+Test (LRT) and the gain in discrimination (ΔAUC).
 
 The module is organised top-to-bottom as:
 
@@ -15,9 +15,9 @@ The module is organised top-to-bottom as:
     4. File loading & cleaning
     5. Dataset inspection
     6. Model specification & preprocessing
-    7. Model fitting & metrics
-    8. Presentation (tables & plots)
-    9. Excel export
+    7. Model fitting, metrics & model comparison
+    8. Presentation (comparison table & plots)
+    9. Exports (summary CSV & full Excel workbook)
    10. Routes & error handlers
 
 Run locally:  flask --app app run --port 5051 --debug
@@ -27,7 +27,6 @@ Production:   gunicorn --workers 2 --bind 0.0.0.0:8000 app:app
 from __future__ import annotations
 
 import csv
-import html
 import io
 import json
 import logging
@@ -61,6 +60,7 @@ from flask import (
     url_for,
 )
 from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_dtype
+from scipy import stats
 from sklearn.metrics import brier_score_loss, roc_auc_score, roc_curve
 from statsmodels.tools.sm_exceptions import (
     ConvergenceWarning,
@@ -77,7 +77,7 @@ from werkzeug.utils import secure_filename
 
 BASE_DIR = Path(__file__).resolve().parent
 INSTANCE_DIR = BASE_DIR / "instance"
-SAMPLE_DATASET = BASE_DIR / "sample_data" / "master_patient_dataset.csv"
+SAMPLE_DATASET = BASE_DIR / "sample_data" / "stage2_cohort.csv"
 PLOTLY_JS = Path(plotly.__file__).parent / "package_data" / "plotly.min.js"
 
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
@@ -87,9 +87,9 @@ WORKSPACE_RETENTION_HOURS = 24
 PREVIEW_ROWS = 5
 SIGNIFICANCE_LEVEL = 0.05
 MIN_EVENTS_PER_VARIABLE = 10
-MAX_OUTCOME_LEVELS = 20
-MAX_CATEGORICAL_LEVELS = 25
+MAX_CATEGORY_LEVELS = 25
 LOGIT_MAX_ITER = 200
+RESULTS_VERSION = 2
 
 NA_TOKENS = {"", "na", "n/a", "nan", "null", "none", "missing", "."}
 
@@ -97,7 +97,7 @@ logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-logger = logging.getLogger("model1")
+logger = logging.getLogger("stage2")
 
 
 def _load_secret_key() -> str:
@@ -124,7 +124,7 @@ app.config.update(
     MAX_CONTENT_LENGTH=MAX_UPLOAD_MB * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    WORKSPACE_DIR=INSTANCE_DIR / "workspaces",
+    WORKSPACE_DIR=BASE_DIR / "uploads",
 )
 
 
@@ -376,7 +376,9 @@ def summarize_dataset(frame: pd.DataFrame) -> dict[str, Any]:
         series = frame[col]
         n_missing = int(series.isna().sum())
         labels = to_labels(series) if not is_datetime64_any_dtype(series) else series.dropna().astype(str)
-        unique_levels = sort_levels(labels.unique()) if labels.nunique() <= MAX_OUTCOME_LEVELS else []
+        n_unique = int(labels.nunique())
+        listed = n_unique <= MAX_CATEGORY_LEVELS
+        counts = labels.value_counts() if listed else pd.Series(dtype=int)
         columns.append(
             {
                 "name": col,
@@ -385,8 +387,9 @@ def summarize_dataset(frame: pd.DataFrame) -> dict[str, Any]:
                 "is_numeric": bool(is_numeric_dtype(series)),
                 "n_missing": n_missing,
                 "pct_missing": 100.0 * n_missing / n_rows if n_rows else 0.0,
-                "n_unique": int(labels.nunique()),
-                "levels": unique_levels,
+                "n_unique": n_unique,
+                "levels": sort_levels(counts.index) if listed else [],
+                "level_counts": {str(k): int(v) for k, v in counts.items()},
                 "examples": ", ".join(list(dict.fromkeys(labels.head(50)))[:3]),
             }
         )
@@ -411,32 +414,45 @@ def _name_tokens(name: str) -> list[str]:
 
 
 def suggest_mapping(summary: dict[str, Any]) -> dict[str, Any]:
-    """Guess the outcome, baseline covariates (Age, Gender, CCI) and ID column."""
+    """Guess the outcome, baseline confounders, phenotype clusters and ID column from names."""
     columns = summary["columns"]
 
-    def find(predicate, kinds=None):
-        for col in columns:
-            if (kinds is None or col["kind"] in kinds) and predicate(col["name"], _name_tokens(col["name"])):
-                return col["name"]
-        return None
+    def find_all(predicate, kinds=None) -> list[str]:
+        return [
+            col["name"] for col in columns
+            if (kinds is None or col["kind"] in kinds) and predicate(col["name"].lower(), _name_tokens(col["name"]))
+        ]
+
+    def find(predicate, kinds=None) -> str | None:
+        matches = find_all(predicate, kinds)
+        return matches[0] if matches else None
 
     outcome_hints = ("mortality", "death", "died", "dead", "outcome", "event", "target",
                      "readmission", "readmit", "complication", "status", "label")
-    target = find(lambda n, t: any(h in n.lower() for h in outcome_hints), kinds={"binary"})
+    target = find(lambda n, t: any(h in n for h in outcome_hints), kinds={"binary"}) or find(
+        lambda n, t: n.endswith("bin"), kinds={"binary"}
+    )
+
+    cluster_hints = ("cluster", "phenotype", "dx", "rx", "mpi")
+    clusters = [
+        name for name in find_all(lambda n, t: any(h in t or n.startswith(h) for h in cluster_hints)
+                                  or "cluster" in n or "phenotype" in n)
+        if name != target and 2 <= next(c["n_unique"] for c in columns if c["name"] == name) <= MAX_CATEGORY_LEVELS
+    ]
 
     covariate_rules = [
-        lambda n, t: "age" in t or n.lower().startswith("age"),
-        lambda n, t: bool({"gender", "sex"} & set(t)) or n.lower().startswith(("gender", "sex")),
-        lambda n, t: "cci" in n.lower() or "charlson" in n.lower(),
+        lambda n, t: "age" in t or n.startswith("age"),
+        lambda n, t: bool({"gender", "sex"} & set(t)) or n.startswith(("gender", "sex")),
+        lambda n, t: "cci" in n or "charlson" in n,
     ]
     covariates = []
     for rule in covariate_rules:
-        match = find(lambda n, t, rule=rule: rule(n, t) and n != target)
-        if match and match not in covariates:
+        match = find(lambda n, t, rule=rule: rule(n, t))
+        if match and match != target and match not in clusters and match not in covariates:
             covariates.append(match)
 
-    id_column = find(lambda n, t: n.lower() in {"id", "mrn"} or (t and t[-1] in {"id", "mrn"}))
-    return {"target": target, "covariates": covariates, "id_column": id_column}
+    id_column = find(lambda n, t: n in {"id", "mrn"} or (bool(t) and t[-1] in {"id", "mrn"}))
+    return {"target": target, "covariates": covariates, "clusters": clusters, "id_column": id_column}
 
 
 def missingness_report(frame: pd.DataFrame, columns: list[str]) -> dict[str, Any]:
@@ -480,14 +496,17 @@ def missingness_report(frame: pd.DataFrame, columns: list[str]) -> dict[str, Any
 
 MISSING_STRATEGIES = {
     "complete_case": "Complete-case analysis (exclude rows with any missing model value)",
-    "report": "Report missingness only (do not fit the model)",
+    "report": "Report missingness only (do not fit the models)",
 }
+REFERENCE_FIELD_PREFIX = "ref::"
 
 
 @dataclass
 class ModelSpec:
     target: str
     covariates: list[str]
+    clusters: list[str]
+    cluster_refs: dict[str, str]
     categorical: list[str] = field(default_factory=list)
     event_value: str | None = None
     id_column: str | None = None
@@ -495,17 +514,23 @@ class ModelSpec:
 
     @property
     def model_columns(self) -> list[str]:
-        return [self.target, *self.covariates]
+        return [self.target, *self.covariates, *self.clusters]
 
     @property
-    def formula(self) -> str:
+    def formula_model1(self) -> str:
         return f"{self.target} ~ " + " + ".join(self.covariates)
+
+    @property
+    def formula_model2(self) -> str:
+        terms = [f"C({c}, ref={self.cluster_refs.get(c)})" for c in self.clusters]
+        return f"{self.formula_model1} + " + " + ".join(terms)
 
 
 @dataclass
 class PreparedData:
     y: pd.Series
-    X: pd.DataFrame
+    X1: pd.DataFrame
+    X2: pd.DataFrame
     row_ids: pd.Series
     event_value: str
     non_event_value: str
@@ -519,25 +544,34 @@ def parse_model_spec(form, frame: pd.DataFrame) -> ModelSpec:
     columns = set(frame.columns)
     target = (form.get("target") or "").strip()
     if not target:
-        raise AnalysisError("Select the outcome (target) column.")
+        raise AnalysisError("Select the dependent (outcome) variable.")
     if target not in columns:
         raise AnalysisError(f"Outcome column '{target}' was not found in the dataset.")
 
-    selected = [c for c in form.getlist("covariates") if c]
-    unknown = [c for c in selected if c not in columns]
-    if unknown:
-        raise AnalysisError(f"Unknown covariate column(s): {', '.join(unknown)}.")
-    covariates = [c for c in frame.columns if c in selected]
+    def selected(field_name: str, label: str) -> list[str]:
+        values = [c for c in form.getlist(field_name) if c]
+        unknown = [c for c in values if c not in columns]
+        if unknown:
+            raise AnalysisError(f"Unknown {label} column(s): {', '.join(unknown)}.")
+        return [c for c in frame.columns if c in values]
+
+    covariates = selected("covariates", "baseline confounder")
+    clusters = selected("clusters", "cluster")
     if not covariates:
-        raise AnalysisError("Select at least one covariate (e.g. Age, Gender, CCI Score).")
-    if target in covariates:
-        raise AnalysisError("The outcome column cannot also be used as a covariate.")
+        raise AnalysisError("Select at least one baseline confounder for Model 1.")
+    if not clusters:
+        raise AnalysisError("Select at least one phenotype cluster variable for Model 2.")
+    if target in covariates or target in clusters:
+        raise AnalysisError("The outcome cannot also be used as a predictor.")
+    overlap = set(covariates) & set(clusters)
+    if overlap:
+        raise AnalysisError(f"Column(s) {', '.join(sorted(overlap))} cannot be both a confounder and a cluster variable.")
 
     id_column = form.get("id_column") or None
     if id_column and id_column not in columns:
         raise AnalysisError(f"ID column '{id_column}' was not found in the dataset.")
-    if id_column and id_column in [target, *covariates]:
-        raise AnalysisError("The ID column cannot be used in the model.")
+    if id_column and id_column in [target, *covariates, *clusters]:
+        raise AnalysisError("The ID column cannot be used in the models.")
 
     strategy = form.get("missing_strategy") or "complete_case"
     if strategy not in MISSING_STRATEGIES:
@@ -546,6 +580,8 @@ def parse_model_spec(form, frame: pd.DataFrame) -> ModelSpec:
     return ModelSpec(
         target=target,
         covariates=covariates,
+        clusters=clusters,
+        cluster_refs={c: (form.get(REFERENCE_FIELD_PREFIX + c) or "").strip() for c in clusters},
         categorical=[c for c in form.getlist("categorical") if c in covariates],
         event_value=(form.get("event_value") or "").strip() or None,
         id_column=id_column,
@@ -578,35 +614,69 @@ def encode_target(series: pd.Series, event_value: str | None) -> tuple[pd.Series
     return (labels == event_value).astype(int).rename(series.name), event_value, non_event
 
 
+def _category_levels(series: pd.Series) -> tuple[pd.Series, list[str]]:
+    labels = to_labels(series)
+    levels = sort_levels(labels.unique())
+    if len(levels) < 2:
+        raise AnalysisError(f"'{series.name}' has a single value in the analysed rows and cannot be estimated.")
+    if len(levels) > MAX_CATEGORY_LEVELS:
+        raise AnalysisError(
+            f"'{series.name}' has {len(levels)} categories (max {MAX_CATEGORY_LEVELS}). "
+            "Is it an identifier or free-text column?"
+        )
+    return labels, levels
+
+
 def encode_covariate(series: pd.Series, force_categorical: bool) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Numeric columns enter as-is; categorical ones become treatment-coded
-    dummies with the first (sorted) level as the reference."""
+    """Numeric confounders enter as-is; categorical ones are treatment-coded
+    with the first (sorted) level as the reference."""
     name = series.name
     if is_datetime64_any_dtype(series):
         raise AnalysisError(f"Covariate '{name}' is a date/time column; derive a numeric variable first.")
 
     if not force_categorical and (is_numeric_dtype(series) or is_bool_dtype(series)):
-        return series.astype(float).to_frame(name), {"column": name, "type": "numeric"}
+        return series.astype(float).to_frame(name), {"column": name, "role": "baseline", "type": "numeric"}
 
-    labels = to_labels(series)
-    levels = sort_levels(labels.unique())
-    if len(levels) < 2:
-        raise AnalysisError(f"Covariate '{name}' has a single value in the analysed rows and cannot be estimated.")
-    if len(levels) > MAX_CATEGORICAL_LEVELS:
-        raise AnalysisError(
-            f"Covariate '{name}' has {len(levels)} categories (max {MAX_CATEGORICAL_LEVELS}). "
-            "Is it an identifier or free-text column?"
-        )
+    labels, levels = _category_levels(series)
     reference = levels[0]
     dummies = pd.DataFrame(
         {f"{name}[T.{level}]": (labels == level).astype(float) for level in levels[1:]},
         index=series.index,
     )
-    return dummies, {"column": name, "type": "categorical", "reference": reference, "levels": levels}
+    return dummies, {"column": name, "role": "baseline", "type": "categorical", "reference": reference, "levels": levels}
+
+
+def encode_cluster(series: pd.Series, reference: str | None, y: pd.Series) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """One-hot encode a phenotype cluster column with pd.get_dummies(drop_first=False),
+    then drop the user-selected reference cluster."""
+    name = series.name
+    labels, levels = _category_levels(series)
+    if not reference:
+        reference = levels[0]
+    if reference not in levels:
+        raise AnalysisError(f"Reference cluster '{reference}' does not occur in '{name}' among the analysed rows.")
+
+    dummies = pd.get_dummies(labels, drop_first=False, dtype=float)
+    dummies = dummies[[level for level in levels if level != reference]]
+    dummies.columns = [f"{name}[T.{level}]" for level in dummies.columns]
+
+    summary = (
+        pd.DataFrame({"level": labels, "event": y.loc[labels.index]})
+        .groupby("level")["event"].agg(["size", "sum"])
+    )
+    level_stats = {
+        level: {"n": int(summary.loc[level, "size"]), "events": int(summary.loc[level, "sum"])}
+        for level in levels
+    }
+    return dummies, {
+        "column": name, "role": "cluster", "type": "categorical",
+        "reference": reference, "levels": levels, "level_stats": level_stats,
+    }
 
 
 def prepare_model_data(frame: pd.DataFrame, spec: ModelSpec) -> PreparedData:
-    """Complete-case filter, encode outcome/covariates and validate the design matrix."""
+    """Complete-case filter on every model column so both models use identical
+    rows (required for the nested LRT), then build the two design matrices."""
     n_input = len(frame)
     complete = frame[spec.model_columns].notna().all(axis=1)
     data = frame.loc[complete]
@@ -615,26 +685,38 @@ def prepare_model_data(frame: pd.DataFrame, spec: ModelSpec) -> PreparedData:
 
     y, event_value, non_event = encode_target(data[spec.target], spec.event_value)
 
-    blocks, encodings = [], []
+    baseline_blocks, encodings = [], []
     for covariate in spec.covariates:
         block, encoding = encode_covariate(data[covariate], covariate in spec.categorical)
-        blocks.append(block)
+        baseline_blocks.append(block)
         encodings.append(encoding)
-    X = sm.add_constant(pd.concat(blocks, axis=1), prepend=True, has_constant="add")
-    X = X.rename(columns={"const": "Intercept"})
 
-    model_warnings = validate_design(X, y)
+    cluster_blocks = []
+    for cluster in spec.clusters:
+        block, encoding = encode_cluster(data[cluster], spec.cluster_refs.get(cluster), y)
+        cluster_blocks.append(block)
+        encodings.append(encoding)
+
+    X1 = sm.add_constant(pd.concat(baseline_blocks, axis=1), prepend=True, has_constant="add")
+    X1 = X1.rename(columns={"const": "Intercept"})
+    X2 = pd.concat([X1, *cluster_blocks], axis=1)
+
+    model_warnings = validate_design(X2, y)
+    for encoding in encodings:
+        for level, stats_ in encoding.get("level_stats", {}).items():
+            if stats_["events"] in (0, stats_["n"]):
+                model_warnings.append(
+                    f"{encoding['column']} = {level} has {'no' if stats_['events'] == 0 else 'only'} events "
+                    f"(n = {stats_['n']}); its odds ratio is not reliably estimable (separation)."
+                )
+
     row_ids = data[spec.id_column] if spec.id_column else pd.Series(data.index + 1, index=data.index)
     return PreparedData(
-        y=y,
-        X=X,
+        y=y, X1=X1, X2=X2,
         row_ids=row_ids.rename(spec.id_column or "Row"),
-        event_value=event_value,
-        non_event_value=non_event,
-        n_input_rows=n_input,
-        n_excluded=int((~complete).sum()),
-        encodings=encodings,
-        warnings=model_warnings,
+        event_value=event_value, non_event_value=non_event,
+        n_input_rows=n_input, n_excluded=int((~complete).sum()),
+        encodings=encodings, warnings=model_warnings,
     )
 
 
@@ -654,21 +736,22 @@ def validate_design(X: pd.DataFrame, y: pd.Series) -> list[str]:
 
     if np.linalg.matrix_rank(X.to_numpy(dtype=float)) < n_params:
         raise AnalysisError(
-            "The covariates are perfectly collinear (one is a linear combination of others). Remove redundant covariates."
+            "The predictors are perfectly collinear (e.g. two cluster columns encode the same grouping, "
+            "or a confounder is a linear combination of others). Remove redundant variables."
         )
 
     model_warnings = []
     events_per_variable = min(n_events, n_non_events) / (n_params - 1)
     if events_per_variable < MIN_EVENTS_PER_VARIABLE:
         model_warnings.append(
-            f"Low events per variable (EPV = {events_per_variable:.1f} < {MIN_EVENTS_PER_VARIABLE}). "
-            "Estimates may be unstable or biased; interpret with caution."
+            f"Low events per variable in Model 2 (EPV = {events_per_variable:.1f} < {MIN_EVENTS_PER_VARIABLE}). "
+            "Estimates may be unstable; interpret with caution."
         )
     return model_warnings
 
 
 # ---------------------------------------------------------------------------
-# 7. Model fitting & metrics
+# 7. Model fitting, metrics & model comparison
 # ---------------------------------------------------------------------------
 
 
@@ -685,7 +768,7 @@ def fit_logistic_regression(y: pd.Series, X: pd.DataFrame) -> tuple[Any, list[st
             ) from exc
         except np.linalg.LinAlgError as exc:
             raise AnalysisError(
-                "The model could not be estimated (singular matrix). Check for collinear or near-constant covariates."
+                "A model could not be estimated (singular matrix). Check for collinear or near-constant predictors."
             ) from exc
 
     fit_warnings = list(dict.fromkeys(
@@ -727,7 +810,7 @@ def odds_ratio_table(result, encodings: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def hanley_mcneil_ci(auc: float, n_events: int, n_non_events: int, z: float = 1.959964) -> tuple[float, float]:
-    """95% CI for the AUROC using the Hanley & McNeil (1982) standard error."""
+    """95% CI for a single AUROC using the Hanley & McNeil (1982) standard error."""
     q1 = auc / (2 - auc)
     q2 = 2 * auc**2 / (1 + auc)
     variance = (
@@ -741,55 +824,119 @@ def discrimination_metrics(y: pd.Series, probabilities: np.ndarray) -> dict[str,
     auc = float(roc_auc_score(y, probabilities))
     fpr, tpr, thresholds = roc_curve(y, probabilities)
     n_events = int(y.sum())
-    ci_low, ci_high = hanley_mcneil_ci(auc, n_events, len(y) - n_events)
-
     youden = tpr - fpr
     best = int(np.argmax(youden))
-    roc = pd.DataFrame(
-        {
-            "Threshold": np.minimum(thresholds, 1.0),
-            "FPR (1 - Specificity)": fpr,
-            "TPR (Sensitivity)": tpr,
-        }
-    )
     return {
         "auroc": auc,
-        "auroc_ci": (ci_low, ci_high),
+        "auroc_ci": hanley_mcneil_ci(auc, n_events, len(y) - n_events),
         "brier": float(brier_score_loss(y, probabilities)),
-        "roc": roc,
+        "roc": pd.DataFrame(
+            {"Threshold": np.minimum(thresholds, 1.0), "FPR (1 - Specificity)": fpr, "TPR (Sensitivity)": tpr}
+        ),
         "youden": {
             "threshold": float(min(thresholds[best], 1.0)),
             "sensitivity": float(tpr[best]),
             "specificity": float(1 - fpr[best]),
-            "fpr": float(fpr[best]),
-            "j": float(youden[best]),
         },
     }
 
 
-def run_model1(frame: pd.DataFrame, spec: ModelSpec, source: dict[str, Any]) -> dict[str, Any]:
-    """End-to-end Model 1 pipeline: preprocess → fit → metrics."""
-    prepared = prepare_model_data(frame, spec)
-    result, fit_warnings = fit_logistic_regression(prepared.y, prepared.X)
+def fit_model(y: pd.Series, X: pd.DataFrame, encodings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fit one logistic model and extract LL, df, AUROC, ORs, CIs and p-values."""
+    result, fit_warnings = fit_logistic_regression(y, X)
+    probabilities = np.asarray(result.predict(X))
+    return {
+        "ll": float(result.llf),
+        "df": int(result.df_model),
+        "n_params": int(len(result.params)),
+        "ll_null": float(result.llnull),
+        "pseudo_r2": float(result.prsquared),
+        "aic": float(result.aic),
+        "bic": float(result.bic),
+        "converged": bool(result.mle_retvals.get("converged", True)),
+        "or_table": odds_ratio_table(result, encodings),
+        "probabilities": probabilities,
+        "summary_text": result.summary2(alpha=SIGNIFICANCE_LEVEL).as_text(),
+        "warnings": fit_warnings,
+        **discrimination_metrics(y, probabilities),
+    }
 
-    probabilities = np.asarray(result.predict(prepared.X))
-    discrimination = discrimination_metrics(prepared.y, probabilities)
-    n = int(result.nobs)
+
+def likelihood_ratio_test(ll1: float, df1: int, ll2: float, df2: int) -> dict[str, float]:
+    """LRT for nested models: LR = 2 × (LL2 − LL1) ~ χ²(df2 − df1)."""
+    ll_diff = ll2 - ll1
+    lr_stat = max(2.0 * ll_diff, 0.0)
+    df_diff = df2 - df1
+    if df_diff <= 0:
+        raise AnalysisError("Model 2 must have more parameters than Model 1 for the likelihood ratio test.")
+    return {
+        "ll_diff": ll_diff,
+        "lr_stat": lr_stat,
+        "df_diff": df_diff,
+        "p_value": float(stats.chi2.sf(lr_stat, df_diff)),
+    }
+
+
+def delong_test(y: pd.Series, p1: np.ndarray, p2: np.ndarray) -> dict[str, float]:
+    """Paired DeLong test for AUC2 − AUC1 (fast midrank algorithm, Sun & Xu 2014)."""
+    y = np.asarray(y)
+    positives, negatives = y == 1, y == 0
+    m, n = int(positives.sum()), int(negatives.sum())
+    predictions = np.vstack([p1, p2])
+
+    tx = np.array([stats.rankdata(p[positives]) for p in predictions])
+    ty = np.array([stats.rankdata(p[negatives]) for p in predictions])
+    tz = np.array([stats.rankdata(np.concatenate([p[positives], p[negatives]])) for p in predictions])
+
+    aucs = tz[:, :m].sum(axis=1) / (m * n) - (m + 1) / (2 * n)
+    v01 = (tz[:, :m] - tx) / n
+    v10 = 1.0 - (tz[:, m:] - ty) / m
+    covariance = np.cov(v01) / m + np.cov(v10) / n
+
+    contrast = np.array([-1.0, 1.0])
+    delta = float(aucs[1] - aucs[0])
+    se = float(np.sqrt(max(contrast @ covariance @ contrast, 0.0)))
+    if se == 0:
+        return {"delta": delta, "se": 0.0, "z": float("nan"), "p_value": float("nan"),
+                "ci_lower": delta, "ci_upper": delta}
+    z = delta / se
+    return {
+        "delta": delta, "se": se, "z": z,
+        "p_value": float(2 * stats.norm.sf(abs(z))),
+        "ci_lower": delta - 1.959964 * se,
+        "ci_upper": delta + 1.959964 * se,
+    }
+
+
+def run_stage2_analysis(frame: pd.DataFrame, spec: ModelSpec, source: dict[str, Any]) -> dict[str, Any]:
+    """End-to-end pipeline: preprocess → fit Model 1 and Model 2 on the same rows → LRT and ΔAUC."""
+    prepared = prepare_model_data(frame, spec)
+    baseline_encodings = [e for e in prepared.encodings if e["role"] == "baseline"]
+    model1 = fit_model(prepared.y, prepared.X1, baseline_encodings)
+    model2 = fit_model(prepared.y, prepared.X2, prepared.encodings)
+
+    lrt = likelihood_ratio_test(model1["ll"], model1["df"], model2["ll"], model2["df"])
+    delong = delong_test(prepared.y, model1["probabilities"], model2["probabilities"])
+    n = len(prepared.y)
     n_events = int(prepared.y.sum())
+
+    run_warnings = list(prepared.warnings)
+    for label, model in (("Model 1", model1), ("Model 2", model2)):
+        run_warnings += [f"{label}: {w}" for w in model["warnings"]]
 
     predictions = pd.DataFrame(
         {
             prepared.row_ids.name: prepared.row_ids.values,
             "Observed": prepared.y.values,
-            "Predicted probability": probabilities,
-            "Linear predictor (logit)": np.asarray(result.fittedvalues),
+            "Model 1 probability": model1["probabilities"],
+            "Model 2 probability": model2["probabilities"],
         }
     )
-    summary_text = result.summary2(alpha=SIGNIFICANCE_LEVEL).as_text()
-
     return {
+        "version": RESULTS_VERSION,
         "spec": asdict(spec),
-        "formula": spec.formula,
+        "formula_model1": spec.formula_model1,
+        "formula_model2": spec.formula_model2,
         "source": {k: source.get(k) for k in ("filename", "sheet")},
         "fitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "event_value": prepared.event_value,
@@ -798,34 +945,20 @@ def run_model1(frame: pd.DataFrame, spec: ModelSpec, source: dict[str, Any]) -> 
         "n_excluded": prepared.n_excluded,
         "n": n,
         "n_events": n_events,
-        "n_non_events": n - n_events,
         "event_rate": n_events / n,
-        "ll1": float(result.llf),
-        "df1": int(result.df_model),
-        "n_params": int(len(result.params)),
-        "ll_null": float(result.llnull),
-        "lr_chi2": float(result.llr),
-        "lr_pvalue": float(result.llr_pvalue),
-        "pseudo_r2": float(result.prsquared),
-        "aic": float(result.aic),
-        "bic": float(result.bic),
-        "converged": bool(result.mle_retvals.get("converged", True)),
-        "iterations": int(result.mle_retvals.get("iterations", 0)),
-        "auroc": discrimination["auroc"],
-        "auroc_ci": discrimination["auroc_ci"],
-        "brier": discrimination["brier"],
-        "youden": discrimination["youden"],
-        "roc": discrimination["roc"],
-        "or_table": odds_ratio_table(result, prepared.encodings),
-        "predictions": predictions,
+        "model1": model1,
+        "model2": model2,
+        "lrt": lrt,
+        "delta_auc": model2["auroc"] - model1["auroc"],
+        "delong": delong,
         "encodings": prepared.encodings,
-        "warnings": prepared.warnings + fit_warnings,
-        "summary_text": summary_text,
+        "predictions": predictions,
+        "warnings": run_warnings,
     }
 
 
 # ---------------------------------------------------------------------------
-# 8. Presentation (tables & plots)
+# 8. Presentation (comparison table & plots)
 # ---------------------------------------------------------------------------
 
 
@@ -855,31 +988,57 @@ def format_p_value(value: Any) -> str:
     return "< 0.001" if value < 0.001 else f"{value:.3f}"
 
 
-def styled_odds_ratio_html(or_table: pd.DataFrame) -> str:
-    """Adjusted OR table (intercept omitted) as a pandas Styler, bolding p < 0.05."""
-    display = or_table.loc[
-        or_table["Term"] != "Intercept",
-        ["Predictor", "Adjusted OR", "95% CI Lower", "95% CI Upper", "p-value"],
-    ].reset_index(drop=True)
-    display["Predictor"] = display["Predictor"].map(html.escape)
+def _or_cell(table: pd.DataFrame, term: str) -> dict[str, Any] | None:
+    rows = table.loc[table["Term"] == term]
+    if rows.empty:
+        return None
+    row = rows.iloc[0]
+    p_value = float(row["p-value"])
+    return {
+        "or": float(row["Adjusted OR"]),
+        "lower": float(row["95% CI Lower"]),
+        "upper": float(row["95% CI Upper"]),
+        "p": p_value,
+        "significant": bool(np.isfinite(p_value) and p_value < SIGNIFICANCE_LEVEL),
+    }
 
-    def bold_significant(row: pd.Series) -> list[str]:
-        significant = pd.notna(row["p-value"]) and row["p-value"] < SIGNIFICANCE_LEVEL
-        style = "font-weight: 700; background-color: #eef2ff;" if significant else ""
-        return [style] * len(row)
 
-    styler = (
-        display.style.apply(bold_significant, axis=1)
-        .format({
-            "Adjusted OR": format_number,
-            "95% CI Lower": format_number,
-            "95% CI Upper": format_number,
-            "p-value": format_p_value,
+def comparison_table(results: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rows for the side-by-side OR table, grouped into baseline confounders and
+    one block per cluster domain (with its reference category shown)."""
+    m1, m2 = results["model1"]["or_table"], results["model2"]["or_table"]
+    rows: list[dict[str, Any]] = [{"kind": "group", "label": "Baseline confounders"}]
+    for term in m2["Term"]:
+        if term == "Intercept" or not any(
+            e["role"] == "baseline" and (term == e["column"] or term.startswith(f"{e['column']}[T."))
+            for e in results["encodings"]
+        ):
+            continue
+        rows.append({
+            "kind": "term", "term": term, "role": "baseline",
+            "label": predictor_label(term, results["encodings"]),
+            "m1": _or_cell(m1, term), "m2": _or_cell(m2, term),
         })
-        .hide(axis="index")
-        .set_table_attributes('class="data-table or-table"')
-    )
-    return styler.to_html()
+
+    for encoding in (e for e in results["encodings"] if e["role"] == "cluster"):
+        column, reference = encoding["column"], encoding["reference"]
+        rows.append({"kind": "group", "label": f"Phenotype clusters: {column}"})
+        for level in encoding["levels"]:
+            stats_ = encoding["level_stats"][level]
+            if level == reference:
+                rows.append({"kind": "reference", "label": f"{column} = {level}", **stats_})
+                continue
+            term = f"{column}[T.{level}]"
+            rows.append({
+                "kind": "term", "term": term, "role": "cluster",
+                "label": f"{column} = {level}", **stats_,
+                "m1": None, "m2": _or_cell(m2, term),
+            })
+    return rows
+
+
+_PLOT_FONT = dict(family="Inter, system-ui, -apple-system, Segoe UI, sans-serif", size=13, color="#1f2937")
+MODEL_COLORS = {"model1": "#2563eb", "model2": "#dc2626"}
 
 
 def figure_to_dict(fig: go.Figure) -> dict[str, Any]:
@@ -889,49 +1048,29 @@ def figure_to_dict(fig: go.Figure) -> dict[str, Any]:
     return figure
 
 
-_PLOT_FONT = dict(family="Inter, system-ui, -apple-system, Segoe UI, sans-serif", size=13, color="#1f2937")
-
-
-def roc_figure(results: dict[str, Any]) -> dict[str, Any]:
-    roc = results["roc"]
-    youden = results["youden"]
+def roc_comparison_figure(results: dict[str, Any]) -> dict[str, Any]:
     fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=[0, 1], y=[0, 1], mode="lines", name="Chance (AUC = 0.5)",
-            line=dict(color="#9ca3af", dash="dash", width=1.5), hoverinfo="skip",
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=roc["FPR (1 - Specificity)"], y=roc["TPR (Sensitivity)"],
-            customdata=roc["Threshold"], mode="lines",
-            name=f"Model 1 (AUC = {results['auroc']:.3f})",
-            line=dict(color="#4f46e5", width=3, shape="hv"),
-            fill="tozeroy", fillcolor="rgba(79, 70, 229, 0.08)",
+    fig.add_trace(go.Scatter(
+        x=[0, 1], y=[0, 1], mode="lines", name="Random chance (AUC = 0.5)",
+        line=dict(color="#9ca3af", dash="dash", width=1.5), hoverinfo="skip",
+    ))
+    for key, label in (("model1", "Model 1 · Baseline"), ("model2", "Model 2 · + Clusters")):
+        model = results[key]
+        roc = model["roc"]
+        fig.add_trace(go.Scatter(
+            x=roc["FPR (1 - Specificity)"], y=roc["TPR (Sensitivity)"], customdata=roc["Threshold"],
+            mode="lines", name=f"{label} (AUC = {model['auroc']:.3f})",
+            line=dict(color=MODEL_COLORS[key], width=2.6, shape="hv"),
             hovertemplate=(
-                "1 − Specificity: %{x:.3f}<br>Sensitivity: %{y:.3f}"
+                f"<b>{label}</b><br>1 − Specificity: %{{x:.3f}}<br>Sensitivity: %{{y:.3f}}"
                 "<br>Threshold: %{customdata:.3f}<extra></extra>"
             ),
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=[youden["fpr"]], y=[youden["sensitivity"]], mode="markers",
-            name=f"Youden optimum (p ≥ {youden['threshold']:.3f})",
-            marker=dict(color="#f59e0b", size=12, line=dict(color="white", width=2)),
-            hovertemplate=(
-                "Youden J = %{customdata:.3f}<br>Sensitivity: %{y:.3f}"
-                "<br>Specificity: %{text}<extra></extra>"
-            ),
-            customdata=[youden["j"]], text=[f"{youden['specificity']:.3f}"],
-        )
-    )
+        ))
     fig.update_layout(
-        font=_PLOT_FONT, margin=dict(l=60, r=20, t=20, b=55), height=460,
+        font=_PLOT_FONT, margin=dict(l=60, r=20, t=20, b=55), height=480,
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white",
         legend=dict(x=0.99, y=0.02, xanchor="right", yanchor="bottom", font=dict(size=11),
-                    bgcolor="rgba(255,255,255,0.9)", bordercolor="#e5e7eb", borderwidth=1),
+                    bgcolor="rgba(255,255,255,0.92)", bordercolor="#e5e7eb", borderwidth=1),
         xaxis=dict(title="1 − Specificity (False Positive Rate)", range=[-0.01, 1.01],
                    gridcolor="#f1f5f9", zeroline=False, constrain="domain"),
         yaxis=dict(title="Sensitivity (True Positive Rate)", range=[-0.01, 1.01],
@@ -941,118 +1080,145 @@ def roc_figure(results: dict[str, Any]) -> dict[str, Any]:
     return figure_to_dict(fig)
 
 
-def forest_figure(results: dict[str, Any]) -> dict[str, Any] | None:
-    table = results["or_table"]
-    table = table[(table["Term"] != "Intercept")]
-    finite = np.isfinite(table[["Adjusted OR", "95% CI Lower", "95% CI Upper"]]).all(axis=1)
-    finite &= (table[["Adjusted OR", "95% CI Lower", "95% CI Upper"]] > 0).all(axis=1)
-    table = table[finite].iloc[::-1]
-    if table.empty:
+def forest_figure(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Model 1 vs Model 2 adjusted ORs on a log scale, one row per predictor."""
+    terms = [r for r in rows if r["kind"] == "term"][::-1]
+    if not terms:
         return None
-
-    significant = table["p-value"] < SIGNIFICANCE_LEVEL
-    fig = go.Figure(
-        go.Scatter(
-            x=table["Adjusted OR"], y=table["Predictor"], mode="markers",
-            marker=dict(size=11, symbol="square",
-                        color=np.where(significant, "#4f46e5", "#94a3b8").tolist()),
+    positions = {r["term"]: i for i, r in enumerate(terms)}
+    fig = go.Figure()
+    for key, label, offset in (("m1", "Model 1", 0.17), ("m2", "Model 2", -0.17)):
+        points = [
+            (positions[r["term"]] + offset, r[key], r["label"]) for r in terms
+            if r[key] and all(np.isfinite([r[key]["or"], r[key]["lower"], r[key]["upper"]]))
+            and r[key]["lower"] > 0
+        ]
+        if not points:
+            continue
+        ys, cells, labels = zip(*points)
+        color = MODEL_COLORS["model1" if key == "m1" else "model2"]
+        fig.add_trace(go.Scatter(
+            x=[c["or"] for c in cells], y=list(ys), mode="markers", name=label,
+            marker=dict(size=9, symbol="square" if key == "m1" else "diamond", color=color),
             error_x=dict(
-                type="data", symmetric=False,
-                array=(table["95% CI Upper"] - table["Adjusted OR"]).tolist(),
-                arrayminus=(table["Adjusted OR"] - table["95% CI Lower"]).tolist(),
-                color="#64748b", thickness=1.6, width=5,
+                type="data", symmetric=False, color=color, thickness=1.5, width=4,
+                array=[c["upper"] - c["or"] for c in cells],
+                arrayminus=[c["or"] - c["lower"] for c in cells],
             ),
-            customdata=np.column_stack([table["95% CI Lower"], table["95% CI Upper"], table["p-value"]]),
+            customdata=[[c["lower"], c["upper"], c["p"]] for c in cells], text=list(labels),
             hovertemplate=(
-                "<b>%{y}</b><br>aOR = %{x:.3f}<br>95% CI %{customdata[0]:.3f} – %{customdata[1]:.3f}"
-                "<br>p = %{customdata[2]:.4f}<extra></extra>"
+                f"<b>%{{text}}</b> · {label}<br>aOR = %{{x:.3f}}"
+                "<br>95% CI %{customdata[0]:.3f} – %{customdata[1]:.3f}<br>p = %{customdata[2]:.4f}<extra></extra>"
             ),
-        )
-    )
-    fig.add_vline(x=1, line=dict(color="#ef4444", dash="dot", width=1.5))
+        ))
+    fig.add_vline(x=1, line=dict(color="#6b7280", dash="dot", width=1.2))
     fig.update_layout(
-        font=_PLOT_FONT, height=max(320, 70 + 48 * len(table)),
-        margin=dict(l=10, r=20, t=20, b=55), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white",
+        font=_PLOT_FONT, height=max(320, 90 + 42 * len(terms)),
+        margin=dict(l=10, r=20, t=10, b=55), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white",
         xaxis=dict(title="Adjusted odds ratio (log scale, 95% CI)", type="log", gridcolor="#f1f5f9"),
-        yaxis=dict(automargin=True, gridcolor="#f8fafc"), showlegend=False,
+        yaxis=dict(tickmode="array", tickvals=list(range(len(terms))), ticktext=[r["label"] for r in terms],
+                   automargin=True, gridcolor="#f8fafc", zeroline=False),
+        legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"),
     )
     return figure_to_dict(fig)
 
 
-def build_results_view(results: dict[str, Any]) -> dict[str, Any]:
+def build_dashboard_view(results: dict[str, Any]) -> dict[str, Any]:
+    rows = comparison_table(results)
     return {
-        "or_table_html": styled_odds_ratio_html(results["or_table"]),
-        "figures": {"roc": roc_figure(results), "forest": forest_figure(results)},
+        "rows": rows,
+        "figures": {"roc": roc_comparison_figure(results), "forest": forest_figure(rows)},
     }
 
 
 # ---------------------------------------------------------------------------
-# 9. Excel export
+# 9. Exports (summary CSV & full Excel workbook)
 # ---------------------------------------------------------------------------
 
-
-def export_summary_rows(results: dict[str, Any]) -> list[tuple[str, Any, str]]:
-    spec = results["spec"]
-    coefficients = dict(zip(results["or_table"]["Term"], results["or_table"]["Coefficient (β)"].round(10)))
-    return [
-        ("model", "Stage 2 · Model 1 — Baseline Logistic Regression", "Model identifier"),
-        ("generated_at_utc", results["fitted_at"], "Time the model was fitted (UTC)"),
-        ("source_file", results["source"]["filename"], "Uploaded dataset"),
-        ("source_sheet", results["source"]["sheet"] or "", "Worksheet used (Excel only)"),
-        ("formula", results["formula"], "Model formula"),
-        ("outcome", spec["target"], "Outcome (dependent) variable"),
-        ("event_value", results["event_value"], "Outcome value coded as 1 (event)"),
-        ("covariates", ", ".join(spec["covariates"]), "Baseline covariates"),
-        ("categorical_covariates", ", ".join(e["column"] for e in results["encodings"] if e["type"] == "categorical"),
-         "Covariates dummy-coded (reference = first sorted level)"),
-        ("missing_data_handling", spec["missing_strategy"], "Missing-data strategy"),
-        ("n_input_rows", results["n_input_rows"], "Rows in the uploaded dataset"),
-        ("n_excluded_missing", results["n_excluded"], "Rows excluded for missing model values"),
-        ("N", results["n"], "Analysed sample size"),
-        ("n_events", results["n_events"], "Number of events (outcome = 1)"),
-        ("n_non_events", results["n_non_events"], "Number of non-events (outcome = 0)"),
-        ("event_rate", results["event_rate"], "Event rate (proportion)"),
-        ("LL1", results["ll1"], "Model 1 log-likelihood — use in LRT: 2 × (LL2 − LL1)"),
-        ("df1", results["df1"], "Model 1 degrees of freedom (predictors, excluding intercept) — LRT df = df2 − df1"),
-        ("n_parameters", results["n_params"], "Estimated parameters including intercept"),
-        ("LL_null", results["ll_null"], "Intercept-only log-likelihood"),
-        ("LR_chi2_vs_null", results["lr_chi2"], "Likelihood-ratio χ² vs intercept-only model"),
-        ("LR_pvalue_vs_null", results["lr_pvalue"], "p-value of the LR test vs intercept-only model"),
-        ("McFadden_pseudo_R2", results["pseudo_r2"], "McFadden pseudo R²"),
-        ("AIC", results["aic"], "Akaike information criterion"),
-        ("BIC", results["bic"], "Bayesian information criterion"),
-        ("AUROC", results["auroc"], "Area under the ROC curve (apparent) — use for ΔAUC = AUC2 − AUC1"),
-        ("AUROC_CI_lower", results["auroc_ci"][0], "95% CI lower (Hanley–McNeil)"),
-        ("AUROC_CI_upper", results["auroc_ci"][1], "95% CI upper (Hanley–McNeil)"),
-        ("Brier_score", results["brier"], "Mean squared error of predicted probabilities"),
-        ("youden_threshold", results["youden"]["threshold"], "Probability cut-off maximising Youden's J"),
-        ("converged", results["converged"], "Optimiser convergence"),
-        ("iterations", results["iterations"], "Newton iterations used"),
-        ("coefficients_json", json.dumps(coefficients), "Coefficient dictionary {term: β} (JSON)"),
-    ]
-
-
-EXPORT_README = [
-    ("How to use this file in Model 2", ""),
-    ("1. Likelihood Ratio Test", "LR = 2 × (LL2 − LL1); df = df2 − df1; p = 1 − χ²_cdf(LR, df). Read LL1 and df1 from Model1_Summary."),
-    ("2. ΔAUC", "ΔAUC = AUROC2 − AUROC1. For a paired DeLong test, join Model1_Predictions to Model 2 predictions on the ID column."),
-    ("3. Same analysis sample", "The LRT is only valid for nested models fitted on identical rows. Use the IDs in Model1_Predictions to align samples."),
-    ("Loading in Python", "pd.read_excel(path, sheet_name='Model1_Summary', index_col='Metric')['Value']"),
+SUMMARY_COLUMNS = [
+    "section", "item", "description",
+    "model_1_estimate", "model_1_ci_lower", "model_1_ci_upper", "model_1_p_value",
+    "model_2_estimate", "model_2_ci_lower", "model_2_ci_upper", "model_2_p_value",
+    "comparison",
 ]
 
 
-def build_export_workbook(results: dict[str, Any]) -> io.BytesIO:
-    summary = pd.DataFrame(export_summary_rows(results), columns=["Metric", "Value", "Description"])
-    coefficients = results["or_table"].copy()
-    coefficients["Significant (p < 0.05)"] = coefficients["p-value"] < SIGNIFICANCE_LEVEL
-    sheets = {
-        "Model1_Summary": summary,
-        "Coefficients": coefficients,
-        "Model1_Predictions": results["predictions"],
-        "ROC_Curve": results["roc"],
-        "README": pd.DataFrame(EXPORT_README, columns=["Topic", "Details"]),
-    }
+def summary_records(results: dict[str, Any]) -> list[dict[str, Any]]:
+    """One tidy table holding study info, fit metrics, LRT, ΔAUC and the
+    side-by-side odds ratios (estimate = adjusted OR)."""
+    m1, m2, lrt, delong = results["model1"], results["model2"], results["lrt"], results["delong"]
+    spec = results["spec"]
+    records: list[dict[str, Any]] = []
 
+    def add(section, item, description, m1_est=None, m2_est=None, comparison=None, **extra):
+        records.append({"section": section, "item": item, "description": description,
+                        "model_1_estimate": m1_est, "model_2_estimate": m2_est, "comparison": comparison, **extra})
+
+    add("study", "source_file", "Uploaded dataset", comparison=results["source"]["filename"])
+    add("study", "outcome", f"Dependent variable (event = {results['event_value']})", comparison=spec["target"])
+    add("study", "formula_model1", "Model 1 formula", comparison=results["formula_model1"])
+    add("study", "formula_model2", "Model 2 formula", comparison=results["formula_model2"])
+    add("study", "fitted_at_utc", "Time the models were fitted (UTC)", comparison=results["fitted_at"])
+    add("study", "n_input_rows", "Rows in the uploaded dataset", comparison=results["n_input_rows"])
+    add("study", "n_excluded_missing", "Rows excluded (complete-case)", comparison=results["n_excluded"])
+
+    add("model_fit", "N", "Analysed sample size (identical for both models)", results["n"], results["n"])
+    add("model_fit", "n_events", "Number of events", results["n_events"], results["n_events"])
+    add("model_fit", "event_rate", "Event rate (proportion)", results["event_rate"], results["event_rate"])
+    add("model_fit", "log_likelihood", "Log-likelihood (LL); comparison = LL2 − LL1", m1["ll"], m2["ll"], lrt["ll_diff"])
+    add("model_fit", "df", "Degrees of freedom (predictors excl. intercept); comparison = df2 − df1",
+        m1["df"], m2["df"], lrt["df_diff"])
+    add("model_fit", "AIC", "Akaike information criterion; comparison = AIC2 − AIC1", m1["aic"], m2["aic"], m2["aic"] - m1["aic"])
+    add("model_fit", "BIC", "Bayesian information criterion; comparison = BIC2 − BIC1", m1["bic"], m2["bic"], m2["bic"] - m1["bic"])
+    add("model_fit", "McFadden_R2", "McFadden pseudo R²", m1["pseudo_r2"], m2["pseudo_r2"], m2["pseudo_r2"] - m1["pseudo_r2"])
+    add("model_fit", "Brier", "Brier score (lower is better)", m1["brier"], m2["brier"], m2["brier"] - m1["brier"])
+    add("discrimination", "AUROC", "Area under the ROC curve (95% CI Hanley–McNeil); comparison = ΔAUC",
+        m1["auroc"], m2["auroc"], results["delta_auc"],
+        model_1_ci_lower=m1["auroc_ci"][0], model_1_ci_upper=m1["auroc_ci"][1],
+        model_2_ci_lower=m2["auroc_ci"][0], model_2_ci_upper=m2["auroc_ci"][1])
+
+    add("comparison", "LR_stat", "Likelihood ratio χ² = 2 × (LL2 − LL1)", comparison=lrt["lr_stat"])
+    add("comparison", "LR_df", "LRT degrees of freedom = df2 − df1", comparison=lrt["df_diff"])
+    add("comparison", "LR_p_value", "LRT p-value, chi2.sf(LR_stat, df_diff)", comparison=lrt["p_value"])
+    add("comparison", "delta_AUC", "ΔAUC = AUC2 − AUC1", comparison=results["delta_auc"])
+    add("comparison", "delta_AUC_ci_lower", "ΔAUC 95% CI lower (DeLong)", comparison=delong["ci_lower"])
+    add("comparison", "delta_AUC_ci_upper", "ΔAUC 95% CI upper (DeLong)", comparison=delong["ci_upper"])
+    add("comparison", "delta_AUC_p_value", "Paired DeLong test p-value", comparison=delong["p_value"])
+
+    for row in comparison_table(results):
+        if row["kind"] == "reference":
+            add("odds_ratio", row["label"], "Reference category", None, 1.0,
+                comparison=f"reference (n = {row['n']}, events = {row['events']})")
+        elif row["kind"] == "term":
+            record: dict[str, Any] = {}
+            for key, prefix in (("m1", "model_1"), ("m2", "model_2")):
+                cell = row[key]
+                if cell:
+                    record.update({f"{prefix}_ci_lower": cell["lower"], f"{prefix}_ci_upper": cell["upper"],
+                                   f"{prefix}_p_value": cell["p"]})
+            add("odds_ratio", row["term"], row["label"],
+                row["m1"]["or"] if row["m1"] else None, row["m2"]["or"] if row["m2"] else None,
+                comparison="baseline confounder" if row["role"] == "baseline" else "cluster term", **record)
+    return records
+
+
+def build_summary_csv(results: dict[str, Any]) -> io.BytesIO:
+    frame = pd.DataFrame(summary_records(results), columns=SUMMARY_COLUMNS)
+    buffer = io.BytesIO()
+    buffer.write(frame.to_csv(index=False, float_format="%.6g").encode("utf-8-sig"))
+    buffer.seek(0)
+    return buffer
+
+
+def build_export_workbook(results: dict[str, Any]) -> io.BytesIO:
+    sheets = {
+        "Summary": pd.DataFrame(summary_records(results), columns=SUMMARY_COLUMNS),
+        "Model1_Coefficients": results["model1"]["or_table"],
+        "Model2_Coefficients": results["model2"]["or_table"],
+        "Predictions": results["predictions"],
+        "ROC_Model1": results["model1"]["roc"],
+        "ROC_Model2": results["model2"]["roc"],
+    }
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         for name, frame in sheets.items():
@@ -1072,8 +1238,13 @@ def _format_worksheet(worksheet, frame: pd.DataFrame) -> None:
     worksheet.freeze_panes = "A2"
     for idx, col in enumerate(frame.columns, start=1):
         values = [str(col)] + [str(v) for v in frame[col].head(200)]
-        width = min(max(len(v) for v in values) + 2, 80)
+        width = min(max(len(v) for v in values) + 2, 70)
         worksheet.column_dimensions[worksheet.cell(row=1, column=idx).column_letter].width = width
+
+
+def _export_name(results: dict[str, Any], suffix: str) -> str:
+    stem = secure_filename(Path(results["source"]["filename"] or "dataset").stem) or "dataset"
+    return f"stage2_{stem}_{datetime.now():%Y%m%d_%H%M}.{suffix}"
 
 
 # ---------------------------------------------------------------------------
@@ -1086,7 +1257,7 @@ app.add_template_filter(format_p_value, "pval")
 
 @app.context_processor
 def inject_globals():
-    return {"retention_hours": WORKSPACE_RETENTION_HOURS}
+    return {"retention_hours": WORKSPACE_RETENTION_HOURS, "significance": SIGNIFICANCE_LEVEL}
 
 
 @app.before_request
@@ -1095,6 +1266,14 @@ def block_cross_site_writes():
         fetch_site = request.headers.get("Sec-Fetch-Site")
         if fetch_site and fetch_site not in {"same-origin", "none"}:
             abort(403, description="Cross-site requests are not allowed.")
+
+
+def load_results() -> dict[str, Any] | None:
+    results = load_object("results")
+    if results is not None and results.get("version") != RESULTS_VERSION:
+        delete_object("results")
+        return None
+    return results
 
 
 def _store_dataset(dataset: dict[str, Any]) -> None:
@@ -1113,26 +1292,19 @@ def index():
         "max_upload_mb": MAX_UPLOAD_MB,
         "allowed_extensions": sorted(ALLOWED_EXTENSIONS),
         "strategies": MISSING_STRATEGIES,
-        "significance": SIGNIFICANCE_LEVEL,
+        "ref_prefix": REFERENCE_FIELD_PREFIX,
+        "has_results": False,
     }
     if dataset is not None:
         summary = summarize_dataset(dataset["df"])
         context["summary"] = summary
-        context["form_state"] = session.get("form_state") or {
-            **suggest_mapping(summary), "categorical": [], "event_value": None,
+        defaults = {
+            **suggest_mapping(summary), "categorical": [], "cluster_refs": {}, "event_value": None,
             "missing_strategy": "complete_case",
         }
-        results = load_object("results")
-        if results is not None:
-            try:
-                context["results"] = results
-                context["view"] = build_results_view(results)
-            except Exception:
-                logger.exception("Could not render stored results")
-                delete_object("results")
-                context.pop("results", None)
-                flash("Previous results could not be displayed. Please re-run the model.", "error")
+        context["form_state"] = {**defaults, **(session.get("form_state") or {})}
         context["missingness"] = load_object("missingness")
+        context["has_results"] = load_results() is not None
     return render_template("index.html", **context)
 
 
@@ -1169,7 +1341,7 @@ def load_sample():
         flash("The sample dataset is unavailable.", "error")
         return redirect(url_for("index"))
     _store_dataset(dataset)
-    flash("Loaded the sample master patient dataset.", "success")
+    flash("Loaded the synthetic sample cohort.", "success")
     return redirect(url_for("index", _anchor="inspect"))
 
 
@@ -1216,10 +1388,13 @@ def analyze():
         return redirect(url_for("index"))
     frame = dataset["df"]
 
+    clusters = request.form.getlist("clusters")
     session["form_state"] = {
         "target": request.form.get("target"),
         "covariates": request.form.getlist("covariates"),
         "categorical": request.form.getlist("categorical"),
+        "clusters": clusters,
+        "cluster_refs": {c: request.form.get(REFERENCE_FIELD_PREFIX + c) for c in clusters},
         "event_value": request.form.get("event_value"),
         "id_column": request.form.get("id_column"),
         "missing_strategy": request.form.get("missing_strategy") or "complete_case",
@@ -1231,16 +1406,15 @@ def analyze():
         if spec.missing_strategy == "report":
             save_object("missingness", report)
             delete_object("results")
-            flash("Missingness report generated. Choose complete-case analysis to fit Model 1.", "info")
+            flash("Missingness report generated. Choose complete-case analysis to fit the models.", "info")
             return redirect(url_for("index", _anchor="missingness"))
-
-        results = run_model1(frame, spec, dataset)
+        results = run_stage2_analysis(frame, spec, dataset)
     except AnalysisError as exc:
         flash(str(exc), "error")
         return redirect(url_for("index", _anchor="specify"))
     except Exception:
-        logger.exception("Model 1 fitting failed")
-        flash("An unexpected error occurred while fitting the model. Check the selected columns and try again.", "error")
+        logger.exception("Stage 2 analysis failed")
+        flash("An unexpected error occurred while fitting the models. Check the selected columns and try again.", "error")
         return redirect(url_for("index", _anchor="specify"))
 
     save_object("results", results)
@@ -1248,30 +1422,57 @@ def analyze():
     if results["n_excluded"]:
         flash(
             f"Complete-case analysis: excluded {results['n_excluded']:,} of {results['n_input_rows']:,} rows "
-            "with missing values in the model columns.",
+            "with missing values, so both models use the same patients.",
             "warning",
         )
-    return redirect(url_for("index", _anchor="results"))
+    return redirect(url_for("dashboard"))
+
+
+@app.get("/dashboard")
+def dashboard():
+    results = load_results()
+    if results is None:
+        flash("Fit the models first to see the dashboard.", "info")
+        return redirect(url_for("index"))
+    try:
+        view = build_dashboard_view(results)
+    except Exception:
+        logger.exception("Could not render stored results")
+        delete_object("results")
+        flash("Previous results could not be displayed. Please re-run the analysis.", "error")
+        return redirect(url_for("index"))
+    return render_template("dashboard.html", results=results, view=view, missingness=load_object("missingness"))
+
+
+@app.get("/export_summary")
+def export_summary():
+    results = load_results()
+    if results is None:
+        flash("Run the analysis before exporting.", "error")
+        return redirect(url_for("index"))
+    try:
+        payload = build_summary_csv(results)
+    except Exception:
+        logger.exception("CSV export failed")
+        flash("Could not build the CSV export.", "error")
+        return redirect(url_for("dashboard"))
+    return send_file(payload, as_attachment=True, download_name=_export_name(results, "csv"), mimetype="text/csv")
 
 
 @app.get("/export")
-def export():
-    results = load_object("results")
+def export_workbook():
+    results = load_results()
     if results is None:
-        flash("Run Model 1 before exporting.", "error")
+        flash("Run the analysis before exporting.", "error")
         return redirect(url_for("index"))
     try:
         workbook = build_export_workbook(results)
     except Exception:
-        logger.exception("Export failed")
+        logger.exception("Excel export failed")
         flash("Could not build the Excel export.", "error")
-        return redirect(url_for("index", _anchor="results"))
-    stem = Path(results["source"]["filename"] or "dataset").stem
-    filename = f"model1_baseline_{secure_filename(stem) or 'dataset'}_{datetime.now():%Y%m%d_%H%M}.xlsx"
+        return redirect(url_for("dashboard"))
     return send_file(
-        workbook,
-        as_attachment=True,
-        download_name=filename,
+        workbook, as_attachment=True, download_name=_export_name(results, "xlsx"),
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 

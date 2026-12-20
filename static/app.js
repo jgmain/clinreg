@@ -98,32 +98,49 @@
     const targetSelect = $("#target");
     const eventSelect = $("#event_value");
     const targetHint = $("#target-hint");
+    const defaultHint = targetHint.innerHTML;
     const formError = $("#form-error");
-    const covariateRows = $$(".covariate-row");
-    const covariateBoxes = $$('input[name="covariates"]');
-    const formula = $("#formula-preview");
+    const covariateRows = $$("#covariate-list .choice-row");
+    const clusterRows = $$("#cluster-list .choice-row");
     const banner = $("#missing-banner");
 
-    const selectedCovariates = () => covariateBoxes.filter((b) => b.checked && !b.disabled).map((b) => b.value);
+    const boxOf = (row) => $('input[type="checkbox"]', row);
+    const checkedIn = (rows) => rows.map(boxOf).filter((b) => b.checked && !b.disabled).map((b) => b.value);
+    const selectedCovariates = () => checkedIn(covariateRows);
+    const selectedClusters = () => checkedIn(clusterRows);
 
     const preferredEvent = (levels) => {
       const preferred = ["1", "true", "yes", "y", "event", "dead", "died", "deceased", "positive"];
       return levels.find((l) => preferred.includes(l.toLowerCase())) ?? levels[levels.length - 1];
     };
 
+    // A column can be the outcome, a confounder or a cluster variable, never two of these.
+    const syncAvailability = () => {
+      const target = targetSelect.value;
+      const covariates = new Set(selectedCovariates());
+      const clusters = new Set(selectedClusters());
+      const apply = (rows, otherRole) =>
+        rows.forEach((row) => {
+          const box = boxOf(row);
+          const column = row.dataset.column;
+          const isTarget = column === target;
+          if (isTarget) box.checked = false;
+          const unavailable = isTarget || otherRole.has(column) || row.dataset.unlisted === "true";
+          box.disabled = unavailable;
+          row.classList.toggle("is-unavailable", unavailable);
+          row.title = isTarget ? "Selected as the outcome" : otherRole.has(column) ? "Already used in the other model block" : "";
+          const ref = $("select", row);
+          if (ref) ref.disabled = !box.checked || box.disabled;
+        });
+      apply(covariateRows, clusters);
+      apply(clusterRows, covariates);
+    };
+
     const updateTarget = (initial = false) => {
       const meta = byName.get(targetSelect.value);
       eventSelect.innerHTML = "";
       targetHint.classList.remove("text-error");
-      targetHint.textContent = "Binary outcome, e.g. 30-day mortality.";
-
-      covariateRows.forEach((row) => {
-        const isTarget = row.dataset.column === targetSelect.value;
-        row.classList.toggle("is-target", isTarget);
-        const box = $('input[name="covariates"]', row);
-        box.disabled = isTarget;
-        if (isTarget) box.checked = false;
-      });
+      targetHint.innerHTML = defaultHint;
 
       if (!meta) {
         eventSelect.disabled = true;
@@ -142,19 +159,29 @@
         ? formState.event_value
         : preferredEvent(meta.levels);
       meta.levels.forEach((level) => eventSelect.add(new Option(level, level, false, level === wanted)));
-      const other = meta.levels.find((l) => l !== eventSelect.value);
-      targetHint.textContent = `${eventSelect.value} = event (1), ${other} = non-event (0).`;
+      describeEvent();
     };
 
-    const updateFormula = () => {
-      const target = targetSelect.value || "Target";
-      const covs = selectedCovariates();
-      formula.textContent = `${target} ~ ${covs.length ? covs.join(" + ") : "…"}`;
+    const describeEvent = () => {
+      const meta = byName.get(targetSelect.value);
+      const other = meta?.levels.find((l) => l !== eventSelect.value);
+      if (other !== undefined) targetHint.textContent = `${eventSelect.value} = event (1), ${other} = non-event (0).`;
+    };
+
+    const updateFormulas = () => {
+      const target = targetSelect.value || "y";
+      const covariates = selectedCovariates();
+      const m1 = `${target} ~ ${covariates.length ? covariates.join(" + ") : "…"}`;
+      const clusterTerms = clusterRows
+        .filter((row) => boxOf(row).checked && !boxOf(row).disabled)
+        .map((row) => `C(${row.dataset.column}, ref=${$("select", row)?.value ?? "?"})`);
+      $("#formula-m1").textContent = m1;
+      $("#formula-m2").textContent = `${m1} + ${clusterTerms.length ? clusterTerms.join(" + ") : "…"}`;
     };
 
     let missingRequest = 0;
     const updateMissingBanner = async () => {
-      const cols = [targetSelect.value, ...selectedCovariates()].filter(Boolean);
+      const cols = [targetSelect.value, ...selectedCovariates(), ...selectedClusters()].filter(Boolean);
       const requestId = ++missingRequest;
       if (!cols.length) {
         banner.hidden = true;
@@ -174,7 +201,7 @@
         $("#missing-banner-text").textContent =
           ` ${data.rows_with_missing.toLocaleString()} of ${data.n_rows.toLocaleString()} rows ` +
           `(${data.pct_rows_with_missing.toFixed(1)}%) have at least one missing value. ` +
-          "Choose complete-case filtering to fit the model on the remaining rows, or generate a missingness report.";
+          "Complete-case filtering fits both models on the remaining rows; or generate a missingness report.";
         const list = $("#missing-banner-list");
         list.innerHTML = "";
         data.per_column.forEach((c) => {
@@ -190,7 +217,8 @@
 
     let debounce;
     const refresh = () => {
-      updateFormula();
+      syncAvailability();
+      updateFormulas();
       clearTimeout(debounce);
       debounce = setTimeout(updateMissingBanner, 150);
     };
@@ -199,27 +227,29 @@
       updateTarget();
       refresh();
     });
-    eventSelect.addEventListener("change", () => {
-      const meta = byName.get(targetSelect.value);
-      const other = meta?.levels.find((l) => l !== eventSelect.value);
-      targetHint.textContent = `${eventSelect.value} = event (1), ${other} = non-event (0).`;
+    eventSelect.addEventListener("change", describeEvent);
+    [...covariateRows, ...clusterRows].forEach((row) => {
+      boxOf(row).addEventListener("change", refresh);
+      $("select", row)?.addEventListener("change", updateFormulas);
     });
-    covariateBoxes.forEach((box) => box.addEventListener("change", refresh));
 
-    $("#covariate-filter")?.addEventListener("input", (event) => {
-      const query = event.target.value.trim().toLowerCase();
-      covariateRows.forEach((row) => {
-        row.hidden = Boolean(query) && !row.dataset.name.includes(query);
-      });
-    });
+    $$(".column-filter").forEach((input) =>
+      input.addEventListener("input", () => {
+        const query = input.value.trim().toLowerCase();
+        $$(".choice-row", $(input.dataset.target)).forEach((row) => {
+          row.hidden = Boolean(query) && !row.dataset.name.includes(query);
+        });
+      })
+    );
 
     modelForm.addEventListener("submit", (event) => {
       formError.textContent = "";
       const meta = byName.get(targetSelect.value);
       let message = "";
-      if (!meta) message = "Select an outcome column.";
-      else if (meta.n_unique !== 2) message = "The outcome must be binary.";
-      else if (!selectedCovariates().length) message = "Select at least one covariate.";
+      if (!meta) message = "Select the dependent variable.";
+      else if (meta.n_unique !== 2) message = "The dependent variable must be binary.";
+      else if (!selectedCovariates().length) message = "Select at least one baseline confounder.";
+      else if (!selectedClusters().length) message = "Select at least one phenotype cluster variable.";
       if (message) {
         event.preventDefault();
         formError.textContent = message;
@@ -229,6 +259,9 @@
       setLoading($("#fit-button"));
     });
 
+    clusterRows.forEach((row) => {
+      if (boxOf(row).disabled) row.dataset.unlisted = "true";
+    });
     updateTarget(true);
     refresh();
   }
@@ -250,8 +283,8 @@
         toImageButtonOptions: { ...config.toImageButtonOptions, filename },
       });
     };
-    draw("roc-plot", figures.roc, "model1_roc_curve");
-    draw("forest-plot", figures.forest, "model1_forest_plot");
+    draw("roc-plot", figures.roc, "stage2_roc_comparison");
+    draw("forest-plot", figures.forest, "stage2_forest_plot");
   } else if (figures) {
     $$(".plot").forEach((el) => {
       el.innerHTML = '<p class="empty">The plotting library failed to load. Refresh the page to try again.</p>';

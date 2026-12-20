@@ -1,4 +1,9 @@
-"""Generate the synthetic master patient dataset used by the "Try sample data" button.
+"""Generate the synthetic Stage 2 cohort used by the "Try sample data" button.
+
+Columns: patient ID, baseline confounders (Age, Gender, CCI_Score), three
+phenotype cluster domains (Dx_Cluster, Rx_Cluster, MPI_Cluster) and the
+12-month mortality outcome fu1ybin. Mortality depends on the clusters beyond
+the confounders, so Model 2 should improve on Model 1.
 
 Usage: python scripts/generate_sample_data.py
 """
@@ -8,27 +13,31 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-N_PATIENTS = 800
+N_PATIENTS = 1200
 SEED = 2026
-OUTPUT = Path(__file__).resolve().parents[1] / "sample_data" / "master_patient_dataset.csv"
+OUTPUT = Path(__file__).resolve().parents[1] / "sample_data" / "stage2_cohort.csv"
 
 
 def generate(n: int = N_PATIENTS, seed: int = SEED) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    age = np.clip(rng.normal(67, 13, n), 18, 98).round()
-    gender = rng.choice(["Female", "Male"], size=n, p=[0.46, 0.54])
-    cci = np.clip(rng.poisson(1.2 + (age - 50).clip(0) / 18), 0, 12)
-    frailty = np.clip(rng.beta(2, 6, n) + (age - 65) / 250, 0, 1).round(3)
-    admission = rng.choice(["Elective", "Emergency"], size=n, p=[0.6, 0.4])
-    bmi = rng.normal(27.5, 5, n).round(1)
+    age = np.clip(rng.normal(72, 11, n), 40, 99).round()
+    gender = rng.choice(["Female", "Male"], size=n, p=[0.48, 0.52])
+    cci = np.clip(rng.poisson(1.5 + (age - 60).clip(0) / 15), 0, 12)
 
-    # True data-generating model includes frailty and admission type, which
-    # Model 2 can add on top of the Model 1 baseline covariates.
+    # Phenotype clusters: diagnoses (4), medications (3) and Multidimensional
+    # Prognostic Index (3, ordered low → high risk, more likely with age).
+    dx = rng.choice([1, 2, 3, 4], size=n, p=[0.40, 0.25, 0.20, 0.15])
+    rx = rng.choice([1, 2, 3], size=n, p=[0.50, 0.30, 0.20])
+    mpi_score = (age - 72) / 11 + 0.3 * cci + rng.normal(0, 1, n)
+    mpi = np.digitize(mpi_score, np.quantile(mpi_score, [0.45, 0.8])) + 1
+
     logit = (
-        -7.2 + 0.055 * age + 0.30 * (gender == "Male") + 0.32 * cci
-        + 2.4 * frailty + 0.6 * (admission == "Emergency")
+        -6.0 + 0.045 * age + 0.25 * (gender == "Male") + 0.18 * cci
+        + np.select([dx == 2, dx == 3, dx == 4], [0.35, 0.75, 1.05], 0.0)
+        + np.select([rx == 2, rx == 3], [0.1, 0.55], 0.0)
+        + np.select([mpi == 2, mpi == 3], [0.55, 1.25], 0.0)
     )
-    mortality = rng.binomial(1, 1 / (1 + np.exp(-logit)))
+    died = rng.binomial(1, 1 / (1 + np.exp(-logit)))
 
     frame = pd.DataFrame(
         {
@@ -36,19 +45,19 @@ def generate(n: int = N_PATIENTS, seed: int = SEED) -> pd.DataFrame:
             "Age": age,
             "Gender": gender,
             "CCI_Score": cci,
-            "BMI": bmi,
-            "Admission_Type": admission,
-            "Frailty_Index": frailty,
-            "Mortality_30d": mortality,
+            "Dx_Cluster": dx,
+            "Rx_Cluster": rx,
+            "MPI_Cluster": mpi,
+            "fu1ybin": died,
         }
     )
-    for column, rate in {"Age": 0.02, "CCI_Score": 0.035, "BMI": 0.06, "Frailty_Index": 0.04}.items():
+    for column, rate in {"Age": 0.015, "CCI_Score": 0.025, "Rx_Cluster": 0.02}.items():
         frame.loc[rng.random(n) < rate, column] = np.nan
-    return frame
+    return frame.astype({"Rx_Cluster": "Int64"})
 
 
 if __name__ == "__main__":
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     data = generate()
     data.to_csv(OUTPUT, index=False)
-    print(f"Wrote {len(data)} rows to {OUTPUT} (event rate {data['Mortality_30d'].mean():.1%})")
+    print(f"Wrote {len(data)} rows to {OUTPUT} (event rate {data['fu1ybin'].mean():.1%})")

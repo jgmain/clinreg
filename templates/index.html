@@ -1,18 +1,5 @@
 {% extends "base.html" %}
 
-{% macro auc_band(auc) -%}
-  {%- if auc >= 0.9 -%}Outstanding
-  {%- elif auc >= 0.8 -%}Excellent
-  {%- elif auc >= 0.7 -%}Acceptable
-  {%- elif auc > 0.5 -%}Poor
-  {%- else -%}No discrimination
-  {%- endif -%}
-{%- endmacro %}
-
-{% block head %}
-  {% if results %}<script src="{{ url_for('plotly_js') }}" defer></script>{% endif %}
-{% endblock %}
-
 {% block topbar_actions %}
   {% if dataset %}
     <form method="post" action="{{ url_for('reset') }}" data-confirm="Clear the uploaded dataset and results?">
@@ -22,20 +9,27 @@
 {% endblock %}
 
 {% block content %}
-{% set step = 4 if results else (3 if dataset else 1) %}
 <ol class="stepper" aria-label="Progress">
   <li class="{{ 'done' if dataset else 'active' }}"><span>1</span>Upload</li>
   <li class="{{ 'done' if dataset else '' }}"><span>2</span>Inspect</li>
-  <li class="{{ 'done' if results else ('active' if dataset else '') }}"><span>3</span>Specify &amp; fit</li>
-  <li class="{{ 'active' if results else '' }}"><span>4</span>Results &amp; export</li>
+  <li class="{{ 'done' if has_results else ('active' if dataset else '') }}"><span>3</span>Configure models</li>
+  <li class="{{ 'done' if has_results else '' }}"><span>4</span>Compare</li>
 </ol>
+
+{% if has_results %}
+  <div class="alert alert-info">
+    <span>Results from the last analysis are ready.</span>
+    <a class="btn btn-primary btn-sm" href="{{ url_for('dashboard') }}">Open dashboard</a>
+  </div>
+{% endif %}
 
 {# ------------------------------------------------------------------ Upload #}
 <section class="card" id="upload">
   <div class="card-head">
     <div>
-      <h2>1. Upload master patient dataset</h2>
-      <p class="muted">One row per patient. Excel (<code>.xlsx</code>, <code>.xls</code>) or <code>.csv</code>, up to {{ max_upload_mb }} MB.</p>
+      <h2>1. Upload master dataset</h2>
+      <p class="muted">One row per patient with the outcome, baseline confounders and phenotype cluster columns.
+        Excel (<code>.xlsx</code>, <code>.xls</code>) or <code>.csv</code>, up to {{ max_upload_mb }} MB.</p>
     </div>
     {% if dataset %}
       <div class="file-chip" title="Uploaded {{ dataset.uploaded_at }} UTC">
@@ -61,7 +55,7 @@
   {% if not dataset %}
     <form method="post" action="{{ url_for('load_sample') }}" class="sample-form">
       <span class="muted">No data at hand?</span>
-      <button class="btn btn-link" type="submit">Try the synthetic sample dataset (800 patients)</button>
+      <button class="btn btn-link" type="submit">Try the synthetic sample cohort (1,200 patients, Dx/Rx/MPI clusters)</button>
     </form>
   {% endif %}
 </section>
@@ -72,7 +66,7 @@
   <div class="card-head">
     <div>
       <h2>2. Dataset inspection</h2>
-      <p class="muted">Check column types and missing values before specifying the model.</p>
+      <p class="muted">Check column types, cluster levels and missing values before configuring the models.</p>
     </div>
     {% if dataset.sheet_names | length > 1 %}
       <form method="post" action="{{ url_for('change_sheet') }}" class="inline-form">
@@ -122,12 +116,13 @@
   <div class="table-wrap">{{ summary.preview_html | safe }}</div>
 </section>
 
-{# ----------------------------------------------------------------- Specify #}
+{# --------------------------------------------------------------- Configure #}
 <section class="card" id="specify">
   <div class="card-head">
     <div>
-      <h2>3. Model specification</h2>
-      <p class="muted">Map the outcome and baseline covariates. Suggested columns are pre-selected.</p>
+      <h2>3. Configure Model 1 and Model 2</h2>
+      <p class="muted">Model 1 uses the baseline confounders. Model 2 adds the phenotype cluster dummies.
+        Both are fitted on the same complete-case rows so the likelihood ratio test is valid.</p>
     </div>
   </div>
 
@@ -137,14 +132,14 @@
   <form method="post" action="{{ url_for('analyze') }}" id="model-form" class="model-form">
     <div class="form-grid">
       <div class="field">
-        <label class="field-label" for="target">Outcome (target) <span class="req">*</span></label>
+        <label class="field-label" for="target">Dependent variable (y) <span class="req">*</span></label>
         <select id="target" name="target" required>
           <option value="">Select outcome column…</option>
           {% for col in summary.columns %}
             <option value="{{ col.name }}" {{ 'selected' if col.name == form_state.target }}>{{ col.name }} ({{ col.kind }})</option>
           {% endfor %}
         </select>
-        <p class="hint" id="target-hint">Binary outcome, e.g. 30-day mortality.</p>
+        <p class="hint" id="target-hint">Binary outcome, e.g. <code>fu1ybin</code> (12-month mortality).</p>
       </div>
 
       <div class="field">
@@ -163,39 +158,74 @@
             <option value="{{ col.name }}" {{ 'selected' if col.name == form_state.id_column }}>{{ col.name }}</option>
           {% endfor %}
         </select>
-        <p class="hint">Exported with predictions so Model 2 can align the same patients.</p>
+        <p class="hint">Included with per-patient predictions in the Excel export.</p>
       </div>
     </div>
 
-    <div class="field">
-      <div class="field-label-row">
-        <span class="field-label">Covariates <span class="req">*</span></span>
-        <input type="search" id="covariate-filter" placeholder="Filter columns…" aria-label="Filter covariates">
+    <div class="predictor-grid">
+      <div class="field predictor-panel panel-m1">
+        <div class="field-label-row">
+          <span class="field-label"><span class="dot dot-m1"></span>Baseline confounders (X<sub>1</sub>) <span class="req">*</span></span>
+          <input type="search" class="column-filter" data-target="#covariate-list" placeholder="Filter…" aria-label="Filter confounders">
+        </div>
+        <div class="choice-list" id="covariate-list">
+          {% for col in summary.columns %}
+            {% set is_cat = not col.is_numeric %}
+            <div class="choice-row" data-name="{{ col.name | lower }}" data-column="{{ col.name }}">
+              <label class="check">
+                <input type="checkbox" name="covariates" value="{{ col.name }}" {{ 'checked' if col.name in form_state.covariates }}>
+                <span class="choice-name">{{ col.name }}</span>
+                <span class="badge badge-{{ col.kind }}">{{ col.kind }}</span>
+                {% if col.n_missing %}<span class="badge badge-warn" title="Missing values">{{ col.n_missing }} missing</span>{% endif %}
+              </label>
+              <label class="toggle" title="{{ 'Text columns are always dummy-coded' if is_cat else 'Dummy-code this numeric column instead of treating it as continuous' }}">
+                <input type="checkbox" name="categorical" value="{{ col.name }}"
+                  {{ 'checked disabled' if is_cat else ('checked' if col.name in form_state.categorical) }}>
+                <span>Categorical</span>
+              </label>
+            </div>
+          {% endfor %}
+        </div>
+        <p class="hint">e.g. Age, Gender, CCI Score. Categorical confounders use the first level as reference.</p>
       </div>
-      <div class="covariate-list" id="covariate-list">
-        {% for col in summary.columns %}
-          {% set is_cat = not col.is_numeric %}
-          <div class="covariate-row" data-name="{{ col.name | lower }}" data-column="{{ col.name }}">
-            <label class="check">
-              <input type="checkbox" name="covariates" value="{{ col.name }}" {{ 'checked' if col.name in form_state.covariates }}>
-              <span class="covariate-name">{{ col.name }}</span>
-              <span class="badge badge-{{ col.kind }}">{{ col.kind }}</span>
-              {% if col.n_missing %}<span class="badge badge-warn" title="Missing values">{{ col.n_missing }} missing</span>{% endif %}
-            </label>
-            <label class="toggle" title="{{ 'Text columns are always treated as categorical' if is_cat else 'Dummy-code this numeric column instead of treating it as continuous' }}">
-              <input type="checkbox" name="categorical" value="{{ col.name }}"
-                {{ 'checked disabled' if is_cat else ('checked' if col.name in form_state.categorical) }}>
-              <span>Categorical</span>
-            </label>
-          </div>
-        {% endfor %}
+
+      <div class="field predictor-panel panel-m2">
+        <div class="field-label-row">
+          <span class="field-label"><span class="dot dot-m2"></span>Phenotype cluster variables (X<sub>2</sub>) <span class="req">*</span></span>
+          <input type="search" class="column-filter" data-target="#cluster-list" placeholder="Filter…" aria-label="Filter cluster variables">
+        </div>
+        <div class="choice-list" id="cluster-list">
+          {% for col in summary.columns %}
+            {% set listed = col.levels | length >= 2 %}
+            <div class="choice-row" data-name="{{ col.name | lower }}" data-column="{{ col.name }}">
+              <label class="check {{ 'is-disabled' if not listed }}" {% if not listed %}title="Needs 2–25 distinct values to be used as clusters"{% endif %}>
+                <input type="checkbox" name="clusters" value="{{ col.name }}"
+                  {{ 'checked' if listed and col.name in form_state.clusters }} {{ 'disabled' if not listed }}>
+                <span class="choice-name">{{ col.name }}</span>
+                <span class="badge">{{ col.n_unique }} levels</span>
+                {% if col.n_missing %}<span class="badge badge-warn">{{ col.n_missing }} missing</span>{% endif %}
+              </label>
+              {% if listed %}
+                {% set chosen = (form_state.cluster_refs or {}).get(col.name) %}
+                <label class="ref-select">
+                  <span>Reference</span>
+                  <select name="{{ ref_prefix }}{{ col.name }}" aria-label="Reference cluster for {{ col.name }}">
+                    {% for level in col.levels %}
+                      <option value="{{ level }}" {{ 'selected' if level == chosen }}>{{ level }} (n={{ col.level_counts[level] }})</option>
+                    {% endfor %}
+                  </select>
+                </label>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+        <p class="hint">Each cluster column is one-hot encoded; the selected reference cluster is dropped and the others are compared with it.</p>
       </div>
-      <p class="hint">Categorical covariates are dummy-coded; the first level (alphabetical / lowest) is the reference.</p>
     </div>
 
     <div class="formula-box">
-      <span class="field-label">Model formula</span>
-      <code id="formula-preview">—</code>
+      <div><span class="field-label"><span class="dot dot-m1"></span>Model 1</span> <code id="formula-m1">—</code></div>
+      <div><span class="field-label"><span class="dot dot-m2"></span>Model 2</span> <code id="formula-m2">—</code></div>
     </div>
 
     <div class="alert alert-warning missing-banner" id="missing-banner" hidden>
@@ -217,13 +247,12 @@
     </fieldset>
 
     <div class="form-actions">
-      <button class="btn btn-primary btn-lg" type="submit" id="fit-button" data-loading="Fitting Model 1…">Run Model 1</button>
+      <button class="btn btn-primary btn-lg" type="submit" id="fit-button" data-loading="Fitting both models…">Fit Model 1 &amp; Model 2</button>
       <span class="hint" id="form-error" role="alert"></span>
     </div>
   </form>
 </section>
 
-{# ------------------------------------------------------------ Missingness #}
 {% if missingness %}
 <section class="card" id="missingness">
   <div class="card-head">
@@ -231,170 +260,13 @@
       <h2>Missingness report</h2>
       <p class="muted">
         {{ '{:,}'.format(missingness.rows_with_missing) }} of {{ '{:,}'.format(missingness.n_rows) }} rows
-        ({{ '%.1f' | format(missingness.pct_rows_with_missing) }}%) have at least one missing value in
-        {{ missingness.columns | join(', ') }}. Complete-case analysis would use {{ '{:,}'.format(missingness.complete_rows) }} rows.
+        ({{ '%.1f' | format(missingness.pct_rows_with_missing) }}%) have at least one missing value in the model columns.
+        Complete-case analysis would use {{ '{:,}'.format(missingness.complete_rows) }} rows.
       </p>
     </div>
   </div>
-  <div class="grid-2">
-    <div class="table-wrap">
-      <table class="data-table">
-        <thead><tr><th>Column</th><th>Missing</th><th>%</th></tr></thead>
-        <tbody>
-          {% for col in missingness.per_column %}
-            <tr><td>{{ col.name }}</td><td class="num">{{ col.n_missing }}</td><td class="num">{{ '%.1f' | format(col.pct_missing) }}</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    <div class="table-wrap">
-      <table class="data-table">
-        <thead><tr><th>Missing pattern (columns)</th><th>Rows</th><th>%</th></tr></thead>
-        <tbody>
-          {% for p in missingness.patterns %}
-            <tr><td>{{ p.columns }}</td><td class="num">{{ p.n_rows }}</td><td class="num">{{ '%.1f' | format(p.pct) }}</td></tr>
-          {% else %}
-            <tr><td colspan="3" class="muted">No missing values.</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </div>
-</section>
-{% endif %}
-
-{# ---------------------------------------------------------------- Results #}
-{% if results %}
-<section id="results" class="results">
-  <div class="results-head">
-    <div>
-      <h2>4. Model 1 results</h2>
-      <p class="muted"><code>{{ results.formula }}</code> · event = <strong>{{ results.spec.target }} = {{ results.event_value }}</strong> · fitted {{ results.fitted_at[:16] | replace('T', ' ') }} UTC</p>
-    </div>
-    <a class="btn btn-primary" href="{{ url_for('export') }}">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4"/><path d="M4 18v2h16v-2"/></svg>
-      Download baseline metrics (.xlsx)
-    </a>
-  </div>
-
-  {% if results.warnings %}
-    <div class="alert alert-warning">
-      <div>
-        <strong>Model diagnostics</strong>
-        <ul>{% for w in results.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
-      </div>
-    </div>
-  {% endif %}
-
-  <div class="metric-grid">
-    <article class="metric-card">
-      <span class="metric-label">Sample size (N) &amp; event rate</span>
-      <span class="metric-value">{{ '{:,}'.format(results.n) }}</span>
-      <span class="metric-sub">
-        Event rate <strong>{{ '%.1f' | format(results.event_rate * 100) }}%</strong>
-        ({{ '{:,}'.format(results.n_events) }} events)
-        {% if results.n_excluded %}· {{ '{:,}'.format(results.n_excluded) }} excluded{% endif %}
-      </span>
-    </article>
-    <article class="metric-card metric-accent">
-      <span class="metric-label">Baseline AUROC</span>
-      <span class="metric-value">{{ '%.3f' | format(results.auroc) }}</span>
-      <span class="metric-sub">
-        95% CI {{ '%.3f' | format(results.auroc_ci[0]) }}–{{ '%.3f' | format(results.auroc_ci[1]) }}
-        · <span class="pill">{{ auc_band(results.auroc) }}</span>
-      </span>
-    </article>
-    <article class="metric-card">
-      <span class="metric-label">Baseline log-likelihood (LL<sub>1</sub>)</span>
-      <span class="metric-value">{{ '%.3f' | format(results.ll1) }}</span>
-      <span class="metric-sub">df<sub>1</sub> = {{ results.df1 }} · LL<sub>null</sub> = {{ '%.3f' | format(results.ll_null) }}</span>
-    </article>
-  </div>
-
-  <div class="stat-row stat-row-compact">
-    <div class="stat"><span class="stat-label">LR χ² vs null</span><span class="stat-value">{{ '%.2f' | format(results.lr_chi2) }} <small>(df {{ results.df1 }}, p {{ results.lr_pvalue | pval }})</small></span></div>
-    <div class="stat"><span class="stat-label">McFadden R²</span><span class="stat-value">{{ '%.3f' | format(results.pseudo_r2) }}</span></div>
-    <div class="stat"><span class="stat-label">AIC / BIC</span><span class="stat-value">{{ '%.1f' | format(results.aic) }} / {{ '%.1f' | format(results.bic) }}</span></div>
-    <div class="stat"><span class="stat-label">Brier score</span><span class="stat-value">{{ '%.3f' | format(results.brier) }}</span></div>
-  </div>
-
-  <section class="card">
-    <h3>Adjusted odds ratios</h3>
-    <p class="muted small">Bold, shaded rows are statistically significant (p &lt; {{ significance }}). Intercept omitted.</p>
-    <div class="table-wrap">{{ view.or_table_html | safe }}</div>
-    {% set refs = results.encodings | selectattr('type', 'equalto', 'categorical') | list %}
-    {% if refs %}
-      <p class="muted small ref-note">Reference categories:
-        {% for e in refs %}<strong>{{ e.column }}</strong> = {{ e.reference }}{{ ', ' if not loop.last }}{% endfor %}.
-      </p>
-    {% endif %}
-  </section>
-
-  <div class="grid-2 grid-results">
-    <section class="card">
-      <h3>ROC curve</h3>
-      <p class="muted small">
-        Sensitivity vs 1 − specificity across all thresholds (hover for values). Youden-optimal cut-off
-        p ≥ {{ '%.3f' | format(results.youden.threshold) }}: sensitivity {{ '%.3f' | format(results.youden.sensitivity) }},
-        specificity {{ '%.3f' | format(results.youden.specificity) }}.
-      </p>
-      <div class="plot plot-roc" id="roc-plot" role="img" aria-label="ROC curve, AUC {{ '%.3f' | format(results.auroc) }}"></div>
-    </section>
-
-    <section class="card">
-      <h3>Forest plot</h3>
-      <p class="muted small">Adjusted OR with 95% CI on a log scale; the dotted line marks OR = 1.</p>
-      {% if view.figures.forest %}
-        <div class="plot" id="forest-plot" role="img" aria-label="Forest plot of adjusted odds ratios"></div>
-      {% else %}
-        <p class="empty">No finite odds ratios to plot.</p>
-      {% endif %}
-    </section>
-  </div>
-
-  <script type="application/json" id="figure-data">{{ view.figures | tojson }}</script>
-
-  <section class="card">
-    <details>
-      <summary>Full coefficient table and statsmodels output</summary>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead><tr><th>Term</th><th>β</th><th>SE</th><th>z</th><th>aOR</th><th>95% CI</th><th>p</th></tr></thead>
-          <tbody>
-            {% for row in results.or_table.to_dict('records') %}
-              <tr>
-                <td>{{ row['Term'] }}</td>
-                <td class="num">{{ row['Coefficient (β)'] | num(4) }}</td>
-                <td class="num">{{ row['Std. Error'] | num(4) }}</td>
-                <td class="num">{{ row['z'] | num(3) }}</td>
-                <td class="num">{{ row['Adjusted OR'] | num(3) }}</td>
-                <td class="num">{{ row['95% CI Lower'] | num(3) }} – {{ row['95% CI Upper'] | num(3) }}</td>
-                <td class="num">{{ row['p-value'] | pval }}</td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <pre class="summary-text">{{ results.summary_text }}</pre>
-    </details>
-  </section>
-
-  <section class="card export-card">
-    <div>
-      <h3>Export for Model 2</h3>
-      <p class="muted">
-        The workbook contains <strong>Model1_Summary</strong> (LL<sub>1</sub>, df<sub>1</sub>, AUROC, N, coefficient dictionary),
-        <strong>Coefficients</strong>, <strong>Model1_Predictions</strong> (per-patient probabilities for paired ΔAUC / DeLong tests),
-        <strong>ROC_Curve</strong> and a <strong>README</strong> on running the LRT.
-      </p>
-    </div>
-    <a class="btn btn-primary" href="{{ url_for('export') }}">Download .xlsx</a>
-  </section>
+  {% include "_missingness_tables.html" %}
 </section>
 {% endif %}
 {% endif %}
-{% endblock %}
-
-{% block scripts %}
-  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 {% endblock %}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Model 1 · Baseline Logistic Regression{% endblock %}</title>
+  <title>{% block title %}Stage 2 · Hierarchical Logistic Regression{% endblock %}</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f46e5'/><path d='M6 24 C12 24 14 8 26 8' stroke='white' stroke-width='3' fill='none' stroke-linecap='round'/></svg>">
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
   {% block head %}{% endblock %}
@@ -16,11 +16,15 @@
           <svg viewBox="0 0 32 32"><path d="M6 24 C12 24 14 8 26 8" /></svg>
         </span>
         <span>
-          <span class="brand-eyebrow">Stage 2 · Model 1</span>
-          <span class="brand-title">Baseline Logistic Regression</span>
+          <span class="brand-eyebrow">Stage 2 · Model 1 vs Model 2</span>
+          <span class="brand-title">Hierarchical Logistic Regression</span>
         </span>
       </a>
-      {% block topbar_actions %}{% endblock %}
+      <nav class="topnav" aria-label="Main">
+        <a href="{{ url_for('index') }}" class="{{ 'active' if request.endpoint == 'index' }}">Configure</a>
+        <a href="{{ url_for('dashboard') }}" class="{{ 'active' if request.endpoint == 'dashboard' }}">Dashboard</a>
+        {% block topbar_actions %}{% endblock %}
+      </nav>
     </div>
   </header>
 
@@ -41,9 +45,10 @@
   </main>
 
   <footer class="footer container">
-    Multivariable logistic regression via <code>statsmodels.Logit</code> · AUROC via <code>sklearn.metrics.roc_auc_score</code>.
-    Data stays on this server and is removed after {{ retention_hours }} hours.
+    Logistic regression via <code>statsmodels.Logit</code> · AUROC via <code>sklearn.metrics.roc_auc_score</code> ·
+    LRT via <code>scipy.stats.chi2.sf</code>. Data stays on this server and is removed after {{ retention_hours }} hours.
   </footer>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>
